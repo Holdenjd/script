@@ -445,10 +445,11 @@ end
 local function attachCameraToCharacter(char)
     if isFreeCam then return end
     local cam = Workspace.CurrentCamera
+    if not cam then return end
+    cam.CameraType = Enum.CameraType.Custom
     local c = char or LocalPlayer.Character
     local hum = c and c:FindFirstChildOfClass("Humanoid")
-    if cam and hum then
-        cam.CameraType = Enum.CameraType.Custom
+    if hum then
         cam.CameraSubject = hum
     end
 end
@@ -544,6 +545,39 @@ local FREECAM_SENSITIVITY = 0.004
 local FREECAM_ACTION = "SprayControlFreeCamSink"
 local FREECAM_RENDER_STEP = "SprayControlFreeCamRender"
 local lastFreeCamTick = os.clock()
+local freeCamCameraTypeConn = nil
+
+local function bindFreeCamCameraGuard()
+    if freeCamCameraTypeConn then
+        if freeCamCameraTypeConn.Connected then
+            freeCamCameraTypeConn:Disconnect()
+        end
+        freeCamCameraTypeConn = nil
+    end
+    if not isFreeCam then return end
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    if cam.CameraType ~= Enum.CameraType.Scriptable then
+        cam.CameraType = Enum.CameraType.Scriptable
+    end
+    freeCamCameraTypeConn = cam:GetPropertyChangedSignal("CameraType"):Connect(function()
+        if isFreeCam and cam.CameraType ~= Enum.CameraType.Scriptable then
+            cam.CameraType = Enum.CameraType.Scriptable
+        end
+    end)
+end
+
+table.insert(connections, Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    if isFreeCam then
+        bindFreeCamCameraGuard()
+    end
+end))
+
+table.insert(connections, UserInputService.WindowFocusReleased:Connect(function()
+    if isFreeCam and UserInputService.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition then
+        UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+    end
+end))
 
 local function bindFreeCamInputSink()
     pcall(function()
@@ -574,11 +608,13 @@ local function stepFreeCam()
     local cam = Workspace.CurrentCamera
     if not cam then return end
 
-    if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+    if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) and not UserInputService:GetFocusedTextBox() then
         UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
         local delta = UserInputService:GetMouseDelta()
-        freeCamYaw = freeCamYaw - delta.X * FREECAM_SENSITIVITY
-        freeCamPitch = math.clamp(freeCamPitch - delta.Y * FREECAM_SENSITIVITY, -math.rad(85), math.rad(85))
+        local dx = math.clamp(delta.X, -200, 200)
+        local dy = math.clamp(delta.Y, -200, 200)
+        freeCamYaw = freeCamYaw - dx * FREECAM_SENSITIVITY
+        freeCamPitch = math.clamp(freeCamPitch - dy * FREECAM_SENSITIVITY, -math.rad(85), math.rad(85))
     elseif UserInputService.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition then
         UserInputService.MouseBehavior = Enum.MouseBehavior.Default
     end
@@ -604,7 +640,9 @@ local function stepFreeCam()
     end
 
     local nextCF = CFrame.new(freeCamPos) * rot
-    cam.CameraType = Enum.CameraType.Scriptable
+    if cam.CameraType ~= Enum.CameraType.Scriptable then
+        cam.CameraType = Enum.CameraType.Scriptable
+    end
     cam.CFrame = nextCF
     -- Keep Camera.Focus synced to FreeCam so Roblox never culls Decal textures or shadows 9,000 studs away in the Map
     cam.Focus = nextCF
@@ -622,16 +660,18 @@ local function setFreeCamActive(active)
         if cam then
             local cf = cam.CFrame
             local rx, ry, _ = cf:ToEulerAnglesYXZ()
-            freeCamPitch = rx
+            freeCamPitch = math.clamp(rx, -math.rad(85), math.rad(85))
             freeCamYaw = ry
             freeCamPos = cf.Position
             cam.CameraType = Enum.CameraType.Scriptable
             cam.Focus = cf
         end
+        bindFreeCamCameraGuard()
         bindFreeCamInputSink()
         -- Bind AFTER Roblox's PlayerModule CameraController (200) so respawns & round transitions never snap/flicker FreeCam
         RunService:BindToRenderStep(FREECAM_RENDER_STEP, Enum.RenderPriority.Camera.Value + 50, stepFreeCam)
     else
+        bindFreeCamCameraGuard()
         pcall(function()
             ContextActionService:UnbindAction(FREECAM_ACTION)
         end)
@@ -2809,6 +2849,13 @@ table.insert(connections, LocalPlayer.CharacterAdded:Connect(function(newChar)
     lastSprayTool = nil
     lastConfirmedSprayTime = 0
     cooldownLoopToken += 1
+
+    if isFreeCam then
+        bindFreeCamCameraGuard()
+        bindFreeCamInputSink()
+    else
+        attachCameraToCharacter(newChar)
+    end
 
     if isSpamming then
         setFadeGuisVisible(false)
