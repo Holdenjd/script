@@ -85,6 +85,39 @@ local initialTpSpray = true
 local initialAllowOverlap = false
 local savedFreeCamCF = nil
 local initialLoadWarning = nil
+local boombox = {
+    activeTab = "SPRAY", -- "SPRAY" | "BOOMBOX"
+    audioId = nil,
+    active = false,
+    autoReplay = true,
+    pool = {},
+    poolMode = "SINGLE", -- "SINGLE" | "ORDER" | "RANDOM"
+    orderIndex = 1,
+    names = {},
+    fetchingNames = {},
+    validCache = {}, -- [tostring(id)] = true (playable) | false (banned/private/archived)
+    scanning = false,
+    rowRefs = {},
+    playToken = 0,
+    headerDot = nil,
+    sprayTabBtn = nil,
+    boomboxTabBtn = nil,
+    sprayPage = nil,
+    boomboxPage = nil,
+    statusBar = nil,
+    nowBadge = nil,
+    nowTitle = nil,
+    tracksLabel = nil,
+    checkBtn = nil,
+    modeBtn = nil,
+    importBtn = nil,
+    clearBtn = nil,
+    box = nil,
+    addBtn = nil,
+    scroll = nil,
+    playBtn = nil,
+    autoBtn = nil,
+}
 
 local function sanitizeIdList(rawList)
     if type(rawList) ~= "table" then
@@ -104,9 +137,14 @@ end
 
 do
     local restoredFromSessionGui = false
+    local restoredBbPoolFromSession = false
     pcall(function()
     local prevGui = getGuiContainer():FindFirstChild("SprayPaintManualGui")
     if prevGui then
+        local savedTab = prevGui:GetAttribute("ActiveTab")
+        if savedTab == "SPRAY" or savedTab == "BOOMBOX" then
+            boombox.activeTab = savedTab
+        end
         local savedMode = prevGui:GetAttribute("PoolMode")
         if savedMode == "RANDOM" or savedMode == "ORDER" or savedMode == "SINGLE" then
             initialPoolMode = savedMode
@@ -128,9 +166,20 @@ do
         initialGuiEnabled = prevGui.Enabled
         local prevMain = prevGui:FindFirstChild("MainFrame")
         if prevMain and prevMain:IsA("Frame") then
-            initialWindowPos = prevMain.Position
+            if prevMain.Size.X.Offset >= 600 then
+                initialWindowPos = prevMain.Position
+            else
+                local dx = math.floor((636 - prevMain.Size.X.Offset) / 2)
+                local dy = math.floor((412 - math.max(280, prevMain.Size.Y.Offset)) / 2)
+                initialWindowPos = UDim2.new(
+                    prevMain.Position.X.Scale,
+                    prevMain.Position.X.Offset - dx,
+                    prevMain.Position.Y.Scale,
+                    prevMain.Position.Y.Offset - dy
+                )
+            end
             initialMinimized = prevMain.Size.Y.Offset <= 50
-            for _, child in ipairs(prevMain:GetChildren()) do
+            for _, child in ipairs(prevMain:GetDescendants()) do
                 if child:IsA("TextButton") then
                     local t = child.Text
                     if t:find("^MANUAL: STOPPED") then
@@ -145,9 +194,9 @@ do
                         initialFreeCam = true
                     elseif t == "FREECAM: OFF" then
                         initialFreeCam = false
-                    elseif t == "TP SPRAY (INF RANGE): ON" then
+                    elseif t:find("^TP SPRAY.*: ON") then
                         initialTpSpray = true
-                    elseif t == "TP SPRAY (INF RANGE): OFF" then
+                    elseif t:find("^TP SPRAY.*: OFF") then
                         initialTpSpray = false
                     end
                 end
@@ -168,6 +217,25 @@ do
         if type(prevGui:GetAttribute("AllowOverlap")) == "boolean" then
             initialAllowOverlap = prevGui:GetAttribute("AllowOverlap")
         end
+        local savedBbId = prevGui:GetAttribute("BoomboxAudioId")
+        if type(savedBbId) == "number" and savedBbId > 0 then
+            boombox.audioId = savedBbId
+        end
+        if type(prevGui:GetAttribute("BoomboxActive")) == "boolean" then
+            boombox.active = prevGui:GetAttribute("BoomboxActive")
+        end
+        if type(prevGui:GetAttribute("BoomboxAutoReplay")) == "boolean" then
+            boombox.autoReplay = prevGui:GetAttribute("BoomboxAutoReplay")
+        end
+        local savedBbMode = prevGui:GetAttribute("BoomboxPoolMode")
+        if savedBbMode == "SINGLE" or savedBbMode == "ORDER" or savedBbMode == "RANDOM" then
+            boombox.poolMode = savedBbMode
+        end
+        local bbCsv = prevGui:GetAttribute("BoomboxPoolCsv")
+        if type(bbCsv) == "string" then
+            boombox.pool = parseDecalIds(bbCsv)
+            restoredBbPoolFromSession = true
+        end
         if initialFreeCam and Workspace.CurrentCamera then
             savedFreeCamCF = Workspace.CurrentCamera.CFrame
         end
@@ -177,7 +245,7 @@ do
             restoredFromSessionGui = true
         else
             for _, d in ipairs(prevGui:GetDescendants()) do
-                if d:IsA("TextBox") then
+                if d:IsA("TextBox") and d.Name ~= "BoomboxAudioBox" then
                     local parsed = parseDecalIds(d.Text)
                     if #parsed > 0 then
                         decalPool = parsed
@@ -190,7 +258,7 @@ do
     end
 end)
 
-if not restoredFromSessionGui and typeof(isfile) == "function" and typeof(readfile) == "function" then
+if typeof(isfile) == "function" and typeof(readfile) == "function" then
     local existsOk, exists = pcall(isfile, SAVE_FILE_NAME)
     if existsOk and exists then
         local readOk, rawJson = pcall(readfile, SAVE_FILE_NAME)
@@ -199,24 +267,52 @@ if not restoredFromSessionGui and typeof(isfile) == "function" and typeof(readfi
                 return HttpService:JSONDecode(rawJson)
             end)
             if decOk and type(data) == "table" then
-                local loadedPool = sanitizeIdList(data.decalPool)
-                if loadedPool then
-                    decalPool = loadedPool
+                if not restoredFromSessionGui then
+                    local loadedPool = sanitizeIdList(data.decalPool)
+                    if loadedPool then
+                        decalPool = loadedPool
+                    end
+                    if data.poolMode == "RANDOM" or data.poolMode == "ORDER" or data.poolMode == "SINGLE" then
+                        initialPoolMode = data.poolMode
+                    end
+                    local sel = tonumber(data.selectedDecalId)
+                    if sel and sel > 0 and math.floor(sel) == sel then
+                        initialSelectedId = sel
+                    end
+                    local bbId = tonumber(data.boomboxAudioId)
+                    if bbId and bbId > 0 and math.floor(bbId) == bbId then
+                        boombox.audioId = bbId
+                    end
+                    if type(data.boomboxAutoReplay) == "boolean" then
+                        boombox.autoReplay = data.boomboxAutoReplay
+                    end
+                    if data.boomboxPoolMode == "SINGLE" or data.boomboxPoolMode == "ORDER" or data.boomboxPoolMode == "RANDOM" then
+                        boombox.poolMode = data.boomboxPoolMode
+                    end
                 end
-                if data.poolMode == "RANDOM" or data.poolMode == "ORDER" or data.poolMode == "SINGLE" then
-                    initialPoolMode = data.poolMode
+                if not restoredBbPoolFromSession then
+                    local loadedBbPool = sanitizeIdList(data.boomboxPool)
+                    if loadedBbPool then
+                        boombox.pool = loadedBbPool
+                    end
                 end
-                local sel = tonumber(data.selectedDecalId)
-                if sel and sel > 0 and math.floor(sel) == sel then
-                    initialSelectedId = sel
+                if type(data.boomboxNames) == "table" then
+                    for k, v in pairs(data.boomboxNames) do
+                        if type(k) == "string" and type(v) == "string" and #v > 0 then
+                            boombox.names[k] = v
+                        end
+                    end
                 end
-            else
+            elseif not restoredFromSessionGui then
                 initialLoadWarning = "Save file corrupted; loaded defaults"
             end
-        else
+        elseif not restoredFromSessionGui then
             initialLoadWarning = "Could not read " .. SAVE_FILE_NAME
         end
     end
+end
+if boombox.audioId and not table.find(boombox.pool, boombox.audioId) then
+    table.insert(boombox.pool, 1, boombox.audioId)
 end
 end
 
@@ -1152,9 +1248,11 @@ local function raycastFromMouse()
         end
     end
 
-    local baseCF = buildSurfaceCFrame(result.Position, result.Normal, hrp.Position, hrp.CFrame.LookVector, false)
-    baseCF = nudgeOntoValidEdge(baseCF, hrp.Position)
-    return findNonOverlappingSlotNear(baseCF, hrp.Position, hrp.CFrame.LookVector, hrp.Position)
+    local orientPos = if isFreeCam then camera.CFrame.Position else hrp.Position
+    local orientLook = if isFreeCam then camera.CFrame.LookVector else hrp.CFrame.LookVector
+    local baseCF = buildSurfaceCFrame(result.Position, result.Normal, orientPos, orientLook, false)
+    baseCF = nudgeOntoValidEdge(baseCF, orientPos)
+    return findNonOverlappingSlotNear(baseCF, orientPos, orientLook, hrp.Position)
 end
 
 -- Smart Random Spot Sampler (covers <=48.5 studs when TP Spray is OFF, or every exposed wall/floor in the current Lobby/Map when TP Spray is ON)
@@ -1666,74 +1764,504 @@ if typeof(syn) == "table" and typeof(syn.protect_gui) == "function" then
 end
 screenGui.Parent = container
 
-local BASE_FULL_HEIGHT = 507
-local PICKER_EXTRA_HEIGHT = 114
-local COLLAPSED_HEIGHT = 36
+local PICKER_EXTRA_HEIGHT = 96
 
 local function getActiveFullHeight()
-    return if aimMode == "SINGLE_PLAYER" then (BASE_FULL_HEIGHT + PICKER_EXTRA_HEIGHT) else BASE_FULL_HEIGHT
+    return 412
 end
+
+boombox.strokes = {}
+boombox.toggles = {}
+boombox.selectors = {}
+boombox.tabIcons = {}
+boombox.searchQuery = ""
+boombox.searchBox = nil
+boombox.sprayGroupBox = nil
+boombox.sprayGroupExpandedHeight = 162
+boombox.sprayGroupCollapsed = false
+boombox.minimizeBtn = nil
+boombox.topDivider = nil
+boombox.sidebarFrame = nil
+boombox.vDivider = nil
 
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.new(0, 240, 0, if isMinimized then COLLAPSED_HEIGHT else getActiveFullHeight())
-mainFrame.Position = initialWindowPos or UDim2.new(0.5, -120, 0.5, -233)
-mainFrame.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+mainFrame.Size = UDim2.new(0, 636, 0, if isMinimized then 46 else 412)
+mainFrame.Position = initialWindowPos or UDim2.new(0.5, -318, 0.5, -206)
+mainFrame.BackgroundColor3 = Color3.fromRGB(8, 8, 10)
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
 mainFrame.ClipsDescendants = true
 mainFrame.Parent = screenGui
 
-do
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 10)
-    corner.Parent = mainFrame
+local poolLabel
+local poolModeBtn = Instance.new("TextButton")
+local clearPoolBtn = Instance.new("TextButton")
+local idBox = Instance.new("TextBox")
+local addIdBtn = Instance.new("TextButton")
+local poolScroll = Instance.new("ScrollingFrame")
 
-    local stroke = Instance.new("UIStroke")
-    stroke.Color = Color3.fromRGB(50, 50, 60)
-    stroke.Thickness = 1.2
-    stroke.Parent = mainFrame
+local toggleBtn = Instance.new("TextButton")
+local spamBtn = Instance.new("TextButton")
+local aimModeBtn = Instance.new("TextButton")
+local playerPickerScroll = Instance.new("ScrollingFrame")
+local freeCamBtn = Instance.new("TextButton")
+local tpSprayBtn = Instance.new("TextButton")
+local overlapBtn = Instance.new("TextButton")
+local statusLabel = Instance.new("TextLabel");
 
+(function()
+    local TweenService = game:GetService("TweenService")
+    local switchTweenInfo = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    local ACCENT_VIOLET = Color3.fromRGB(125, 85, 255)
+    local ACCENT_VIOLET_STROKE = Color3.fromRGB(148, 112, 255)
+    local ACCENT_VIOLET_DIM = Color3.fromRGB(108, 74, 218)
+    local BORDER_DARK = Color3.fromRGB(26, 26, 32)
+    local BORDER_CTRL = Color3.fromRGB(32, 32, 39)
+    local BG_GROUP = Color3.fromRGB(11, 11, 14)
+    local BG_CTRL = Color3.fromRGB(16, 16, 20)
+
+    local function addCorner(parent, r)
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, r)
+        c.Parent = parent
+        return c
+    end
+
+    local function addStroke(parent, col, thick)
+        local s = Instance.new("UIStroke")
+        s.Color = col
+        s.Thickness = thick or 1
+        s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        s.Parent = parent
+        return s
+    end
+
+    local function addListAndPadding(scroll)
+        local pad = Instance.new("UIPadding")
+        pad.PaddingTop = UDim.new(0, 4)
+        pad.PaddingBottom = UDim.new(0, 4)
+        pad.PaddingLeft = UDim.new(0, 4)
+        pad.PaddingRight = UDim.new(0, 6)
+        pad.Parent = scroll
+        local lay = Instance.new("UIListLayout")
+        lay.Padding = UDim.new(0, 4)
+        lay.SortOrder = Enum.SortOrder.LayoutOrder
+        lay.Parent = scroll
+    end
+
+    local function styleActionButton(btn, labelText)
+        btn.BackgroundColor3 = BG_CTRL
+        btn.Font = Enum.Font.RobotoMono
+        btn.Text = labelText
+        btn.TextColor3 = Color3.fromRGB(186, 186, 198)
+        btn.TextSize = 11
+        btn.BorderSizePixel = 0
+        addCorner(btn, 3)
+        return addStroke(btn, BORDER_CTRL, 1)
+    end
+
+    local function mountPillToggle(hitBtn, parent, yPos, labelText)
+        hitBtn.Size = UDim2.new(1, 0, 0, 24)
+        hitBtn.Position = UDim2.new(0, 0, 0, yPos)
+        hitBtn.BackgroundTransparency = 1
+        hitBtn.BorderSizePixel = 0
+        hitBtn.Text = ""
+        hitBtn.AutoButtonColor = false
+        hitBtn.Parent = parent
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -44, 1, 0)
+        lbl.Position = UDim2.new(0, 0, 0, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.RobotoMono
+        lbl.Text = labelText
+        lbl.TextColor3 = Color3.fromRGB(150, 150, 162)
+        lbl.TextSize = 11
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextTruncate = Enum.TextTruncate.AtEnd
+        lbl.Parent = hitBtn
+
+        local track = Instance.new("Frame")
+        track.Size = UDim2.new(0, 36, 0, 18)
+        track.Position = UDim2.new(1, -36, 0.5, -9)
+        track.BackgroundColor3 = Color3.fromRGB(18, 18, 23)
+        track.BorderSizePixel = 0
+        track.Parent = hitBtn
+        local tc = Instance.new("UICorner")
+        tc.CornerRadius = UDim.new(1, 0)
+        tc.Parent = track
+        local ts = addStroke(track, Color3.fromRGB(38, 38, 46), 1)
+
+        local knob = Instance.new("Frame")
+        knob.Size = UDim2.new(0, 12, 0, 12)
+        knob.Position = UDim2.new(0, 3, 0.5, -6)
+        knob.BackgroundColor3 = Color3.fromRGB(238, 238, 244)
+        knob.BorderSizePixel = 0
+        knob.Parent = track
+        local kc = Instance.new("UICorner")
+        kc.CornerRadius = UDim.new(1, 0)
+        kc.Parent = knob
+
+        return function(on)
+            local targetTrack = if on then ACCENT_VIOLET else Color3.fromRGB(18, 18, 23)
+            local targetStroke = if on then ACCENT_VIOLET_STROKE else Color3.fromRGB(38, 38, 46)
+            local targetPos = if on then UDim2.new(0, 21, 0.5, -6) else UDim2.new(0, 3, 0.5, -6)
+            lbl.TextColor3 = if on then Color3.fromRGB(238, 238, 246) else Color3.fromRGB(150, 150, 162)
+            TweenService:Create(track, switchTweenInfo, { BackgroundColor3 = targetTrack }):Play()
+            TweenService:Create(ts, switchTweenInfo, { Color = targetStroke }):Play()
+            TweenService:Create(knob, switchTweenInfo, { Position = targetPos }):Play()
+        end
+    end
+
+    local function mountSelector(selBtn, parent, yPos, captionText)
+        local wrap = Instance.new("Frame")
+        wrap.Size = UDim2.new(1, 0, 0, 46)
+        wrap.Position = UDim2.new(0, 0, 0, yPos)
+        wrap.BackgroundTransparency = 1
+        wrap.Parent = parent
+
+        local cap = Instance.new("TextLabel")
+        cap.Size = UDim2.new(1, 0, 0, 15)
+        cap.Position = UDim2.new(0, 0, 0, 0)
+        cap.BackgroundTransparency = 1
+        cap.Font = Enum.Font.RobotoMono
+        cap.Text = captionText
+        cap.TextColor3 = Color3.fromRGB(224, 224, 234)
+        cap.TextSize = 11
+        cap.TextXAlignment = Enum.TextXAlignment.Left
+        cap.Parent = wrap
+
+        selBtn.Size = UDim2.new(1, 0, 0, 27)
+        selBtn.Position = UDim2.new(0, 0, 0, 19)
+        selBtn.BackgroundColor3 = BG_CTRL
+        selBtn.BorderSizePixel = 0
+        selBtn.Text = ""
+        selBtn.Parent = wrap
+        addCorner(selBtn, 3)
+        local st = addStroke(selBtn, BORDER_CTRL, 1)
+
+        local valLbl = Instance.new("TextLabel")
+        valLbl.Size = UDim2.new(1, -28, 1, 0)
+        valLbl.Position = UDim2.new(0, 9, 0, 0)
+        valLbl.BackgroundTransparency = 1
+        valLbl.Font = Enum.Font.RobotoMono
+        valLbl.Text = ""
+        valLbl.TextColor3 = Color3.fromRGB(236, 236, 244)
+        valLbl.TextSize = 11
+        valLbl.TextXAlignment = Enum.TextXAlignment.Left
+        valLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        valLbl.Parent = selBtn
+
+        local chev = Instance.new("TextLabel")
+        chev.Size = UDim2.new(0, 18, 1, 0)
+        chev.Position = UDim2.new(1, -21, 0, 0)
+        chev.BackgroundTransparency = 1
+        chev.Font = Enum.Font.RobotoMono
+        chev.Text = "v"
+        chev.TextColor3 = Color3.fromRGB(145, 145, 158)
+        chev.TextSize = 11
+        chev.Parent = selBtn
+
+        return valLbl, st
+    end
+
+    local function createGroupbox(parent, nameStr, titleText, fullHeight, layoutOrder)
+        local box = Instance.new("Frame")
+        box.Name = nameStr
+        box.LayoutOrder = layoutOrder or 1
+        box.Size = UDim2.new(1, 0, 0, fullHeight)
+        box.BackgroundColor3 = BG_GROUP
+        box.BorderSizePixel = 0
+        box.ClipsDescendants = true
+        box.Parent = parent
+        addCorner(box, 4)
+        addStroke(box, BORDER_DARK, 1)
+
+        local hdrBtn = Instance.new("TextButton")
+        hdrBtn.Name = "Header"
+        hdrBtn.Size = UDim2.new(1, 0, 0, 32)
+        hdrBtn.BackgroundTransparency = 1
+        hdrBtn.Text = ""
+        hdrBtn.Parent = box
+
+        local titleLbl = Instance.new("TextLabel")
+        titleLbl.Name = "Title"
+        titleLbl.Size = UDim2.new(1, -34, 1, 0)
+        titleLbl.Position = UDim2.new(0, 11, 0, 0)
+        titleLbl.BackgroundTransparency = 1
+        titleLbl.Font = Enum.Font.RobotoMono
+        titleLbl.Text = titleText
+        titleLbl.TextColor3 = Color3.fromRGB(240, 240, 246)
+        titleLbl.TextSize = 12
+        titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+        titleLbl.Parent = hdrBtn
+
+        local chev = Instance.new("TextLabel")
+        chev.Size = UDim2.new(0, 18, 1, 0)
+        chev.Position = UDim2.new(1, -24, 0, 0)
+        chev.BackgroundTransparency = 1
+        chev.Font = Enum.Font.RobotoMono
+        chev.Text = "v"
+        chev.TextColor3 = Color3.fromRGB(210, 210, 222)
+        chev.TextSize = 12
+        chev.Parent = hdrBtn
+
+        local div = Instance.new("Frame")
+        div.Size = UDim2.new(1, 0, 0, 1)
+        div.Position = UDim2.new(0, 0, 0, 32)
+        div.BackgroundColor3 = BORDER_DARK
+        div.BorderSizePixel = 0
+        div.Parent = box
+
+        local body = Instance.new("Frame")
+        body.Name = "Body"
+        body.Size = UDim2.new(1, -20, 1, -42)
+        body.Position = UDim2.new(0, 10, 0, 40)
+        body.BackgroundTransparency = 1
+        body.Parent = box
+
+        local state = { collapsed = false, expandedHeight = fullHeight, box = box, chev = chev, div = div }
+        table.insert(connections, hdrBtn.Activated:Connect(function()
+            state.collapsed = not state.collapsed
+            div.Visible = not state.collapsed
+            chev.Text = if state.collapsed then ">" else "v"
+            box.Size = UDim2.new(1, 0, 0, if state.collapsed then 32 else state.expandedHeight)
+        end))
+
+        return box, body, titleLbl, state
+    end
+
+    -- Outer frame corner + stroke
+    addCorner(mainFrame, 4)
+    addStroke(mainFrame, BORDER_DARK, 1)
+
+    -- Top Header Bar (46px tall, draggable)
     local topBar = Instance.new("Frame")
     topBar.Name = "TopBar"
-    topBar.Size = UDim2.new(1, 0, 0, COLLAPSED_HEIGHT)
-    topBar.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
+    topBar.Size = UDim2.new(1, 0, 0, 46)
+    topBar.BackgroundColor3 = Color3.fromRGB(8, 8, 10)
     topBar.BorderSizePixel = 0
     topBar.Parent = mainFrame
 
-    local topBarCorner = Instance.new("UICorner")
-    topBarCorner.CornerRadius = UDim.new(0, 10)
-    topBarCorner.Parent = topBar
+    local brandBg = Instance.new("Frame")
+    brandBg.Size = UDim2.new(0, 160, 1, 0)
+    brandBg.BackgroundColor3 = Color3.fromRGB(10, 10, 13)
+    brandBg.BorderSizePixel = 0
+    brandBg.Parent = topBar
 
-    local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -52, 1, 0)
-    title.Position = UDim2.new(0, 12, 0, 0)
-    title.BackgroundTransparency = 1
-    title.Font = Enum.Font.GothamBold
-    title.Text = "Spray Paint Control"
-    title.TextColor3 = Color3.fromRGB(235, 235, 240)
-    title.TextSize = 14
-    title.TextXAlignment = Enum.TextXAlignment.Left
-    title.Parent = topBar
+    local dot = Instance.new("Frame")
+    dot.Name = "StateDot"
+    dot.Size = UDim2.new(0, 6, 0, 6)
+    dot.Position = UDim2.new(0, 14, 0.5, -3)
+    dot.BackgroundColor3 = ACCENT_VIOLET
+    dot.BorderSizePixel = 0
+    dot.Parent = brandBg
+    addCorner(dot, 6)
+    boombox.headerDot = dot
+
+    local brandTitle = Instance.new("TextLabel")
+    brandTitle.Size = UDim2.new(1, -24, 1, 0)
+    brandTitle.Position = UDim2.new(0, 18, 0, 0)
+    brandTitle.BackgroundTransparency = 1
+    brandTitle.Font = Enum.Font.RobotoMono
+    brandTitle.Text = "Bypass Hub"
+    brandTitle.TextColor3 = Color3.fromRGB(242, 242, 248)
+    brandTitle.TextSize = 14
+    brandTitle.TextXAlignment = Enum.TextXAlignment.Center
+    brandTitle.Parent = brandBg
+
+    -- Top Search Bar (right header cell)
+    local searchWrap = Instance.new("Frame")
+    searchWrap.Name = "SearchWrap"
+    searchWrap.Size = UDim2.new(1, -214, 0, 30)
+    searchWrap.Position = UDim2.new(0, 172, 0.5, -15)
+    searchWrap.BackgroundColor3 = BG_GROUP
+    searchWrap.BorderSizePixel = 0
+    searchWrap.Parent = topBar
+    addCorner(searchWrap, 4)
+    addStroke(searchWrap, BORDER_DARK, 1)
+
+    -- Geometric Magnifying Glass Icon
+    local lens = Instance.new("Frame")
+    lens.Size = UDim2.new(0, 9, 0, 9)
+    lens.Position = UDim2.new(0, 11, 0.5, -6)
+    lens.BackgroundTransparency = 1
+    lens.Parent = searchWrap
+    local lensC = Instance.new("UICorner")
+    lensC.CornerRadius = UDim.new(1, 0)
+    lensC.Parent = lens
+    local lensS = Instance.new("UIStroke")
+    lensS.Color = Color3.fromRGB(138, 138, 150)
+    lensS.Thickness = 1.4
+    lensS.Parent = lens
+
+    local handle = Instance.new("Frame")
+    handle.Size = UDim2.new(0, 5, 0, 1.5)
+    handle.Position = UDim2.new(0, 19, 0.5, 3)
+    handle.Rotation = 45
+    handle.BackgroundColor3 = Color3.fromRGB(138, 138, 150)
+    handle.BorderSizePixel = 0
+    handle.Parent = searchWrap
+
+    local sBox = Instance.new("TextBox")
+    sBox.Name = "SearchBox"
+    sBox.Size = UDim2.new(1, -38, 1, 0)
+    sBox.Position = UDim2.new(0, 30, 0, 0)
+    sBox.BackgroundTransparency = 1
+    sBox.Font = Enum.Font.RobotoMono
+    sBox.PlaceholderText = "Search"
+    sBox.PlaceholderColor3 = Color3.fromRGB(128, 128, 140)
+    sBox.Text = ""
+    sBox.TextColor3 = Color3.fromRGB(238, 238, 245)
+    sBox.TextSize = 12
+    sBox.TextXAlignment = Enum.TextXAlignment.Center
+    sBox.ClearTextOnFocus = false
+    sBox.Parent = searchWrap
+    boombox.searchBox = sBox
 
     local minimizeBtn = Instance.new("TextButton")
-    minimizeBtn.Size = UDim2.new(0, 28, 0, 24)
-    minimizeBtn.Position = UDim2.new(1, -34, 0.5, -12)
-    minimizeBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
-    minimizeBtn.Font = Enum.Font.GothamBold
+    minimizeBtn.Size = UDim2.new(0, 30, 0, 30)
+    minimizeBtn.Position = UDim2.new(1, -38, 0.5, -15)
+    minimizeBtn.BackgroundColor3 = BG_GROUP
+    minimizeBtn.Font = Enum.Font.RobotoMono
     minimizeBtn.Text = if isMinimized then "+" else "-"
-    minimizeBtn.TextColor3 = Color3.fromRGB(220, 220, 230)
-    minimizeBtn.TextSize = 16
+    minimizeBtn.TextColor3 = Color3.fromRGB(215, 215, 226)
+    minimizeBtn.TextSize = 15
     minimizeBtn.BorderSizePixel = 0
     minimizeBtn.Parent = topBar
+    addCorner(minimizeBtn, 4)
+    addStroke(minimizeBtn, BORDER_DARK, 1)
+    boombox.minimizeBtn = minimizeBtn
 
-    local minCorner = Instance.new("UICorner")
-    minCorner.CornerRadius = UDim.new(0, 6)
-    minCorner.Parent = minimizeBtn
+    local topDivider = Instance.new("Frame")
+    topDivider.Size = UDim2.new(1, 0, 0, 1)
+    topDivider.Position = UDim2.new(0, 0, 0, 46)
+    topDivider.BackgroundColor3 = BORDER_DARK
+    topDivider.BorderSizePixel = 0
+    topDivider.Visible = not isMinimized
+    topDivider.Parent = mainFrame
+    boombox.topDivider = topDivider
+
+    -- Left Sidebar Navigation (160px wide)
+    local sidebar = Instance.new("Frame")
+    sidebar.Name = "Sidebar"
+    sidebar.Size = UDim2.new(0, 160, 1, -73)
+    sidebar.Position = UDim2.new(0, 0, 0, 47)
+    sidebar.BackgroundColor3 = Color3.fromRGB(10, 10, 13)
+    sidebar.BorderSizePixel = 0
+    sidebar.Parent = mainFrame
+    boombox.sidebarFrame = sidebar
+
+    local vDiv = Instance.new("Frame")
+    vDiv.Size = UDim2.new(0, 1, 1, -26)
+    vDiv.Position = UDim2.new(0, 160, 0, 0)
+    vDiv.BackgroundColor3 = BORDER_DARK
+    vDiv.BorderSizePixel = 0
+    vDiv.Visible = not isMinimized
+    vDiv.Parent = mainFrame
+    boombox.vDivider = vDiv
+
+    local function createSidebarTab(nameStr, labelText, yOffset, iconKind)
+        local btn = Instance.new("TextButton")
+        btn.Name = nameStr
+        btn.Size = UDim2.new(1, 0, 0, 36)
+        btn.Position = UDim2.new(0, 0, 0, yOffset)
+        btn.BackgroundColor3 = Color3.fromRGB(18, 18, 23)
+        btn.BackgroundTransparency = 1
+        btn.BorderSizePixel = 0
+        btn.AutoButtonColor = false
+        btn.Text = ""
+        btn.Parent = sidebar
+
+        local iconBox = Instance.new("Frame")
+        iconBox.Size = UDim2.new(0, 16, 0, 16)
+        iconBox.Position = UDim2.new(0, 14, 0.5, -8)
+        iconBox.BackgroundTransparency = 1
+        iconBox.Parent = btn
+
+        local iconParts = {}
+        if iconKind == "SPRAY" then
+            -- Obsidian Eye / Target Crosshair Icon in #7D55FF
+            local outer = Instance.new("Frame")
+            outer.Size = UDim2.new(0, 14, 0, 10)
+            outer.Position = UDim2.new(0.5, -7, 0.5, -5)
+            outer.BackgroundTransparency = 1
+            outer.Parent = iconBox
+            local oc = Instance.new("UICorner")
+            oc.CornerRadius = UDim.new(1, 0)
+            oc.Parent = outer
+            local os = Instance.new("UIStroke")
+            os.Color = ACCENT_VIOLET
+            os.Thickness = 1.4
+            os.Parent = outer
+            table.insert(iconParts, { inst = os, prop = "Color" })
+
+            local pupil = Instance.new("Frame")
+            pupil.Size = UDim2.new(0, 4, 0, 4)
+            pupil.Position = UDim2.new(0.5, -2, 0.5, -2)
+            pupil.BackgroundColor3 = ACCENT_VIOLET
+            pupil.BorderSizePixel = 0
+            pupil.Parent = iconBox
+            local pc = Instance.new("UICorner")
+            pc.CornerRadius = UDim.new(1, 0)
+            pc.Parent = pupil
+            table.insert(iconParts, { inst = pupil, prop = "BackgroundColor3" })
+        else
+            -- Obsidian Audio Equalizer Icon in #7D55FF
+            local heights = { 6, 12, 8, 10 }
+            for idx, h in ipairs(heights) do
+                local bar = Instance.new("Frame")
+                bar.Size = UDim2.new(0, 2, 0, h)
+                bar.Position = UDim2.new(0, (idx - 1) * 4 + 1, 0.5, -math.floor(h / 2))
+                bar.BackgroundColor3 = ACCENT_VIOLET_DIM
+                bar.BorderSizePixel = 0
+                bar.Parent = iconBox
+                addCorner(bar, 1)
+                table.insert(iconParts, { inst = bar, prop = "BackgroundColor3" })
+            end
+        end
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Name = "TabLabel"
+        lbl.Size = UDim2.new(1, -44, 1, 0)
+        lbl.Position = UDim2.new(0, 38, 0, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.RobotoMono
+        lbl.Text = labelText
+        lbl.TextColor3 = Color3.fromRGB(142, 142, 154)
+        lbl.TextSize = 12
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = btn
+
+        return btn, lbl, iconParts
+    end
+
+    local sTab, sTabLbl, sTabIcons = createSidebarTab("SprayTabBtn", "Spray Paint", 6, "SPRAY")
+    boombox.sprayTabBtn = sTab
+    boombox.tabIcons.spray = { label = sTabLbl, parts = sTabIcons }
+
+    local bTab, bTabLbl, bTabIcons = createSidebarTab("BoomboxTabBtn", "Boombox", 44, "BOOMBOX")
+    boombox.boomboxTabBtn = bTab
+    boombox.tabIcons.boombox = { label = bTabLbl, parts = bTabIcons }
+
+    -- Sidebar Keybind Footer Hint
+    local keyHint = Instance.new("TextLabel")
+    keyHint.Size = UDim2.new(1, -24, 0, 20)
+    keyHint.Position = UDim2.new(0, 12, 1, -28)
+    keyHint.BackgroundTransparency = 1
+    keyHint.Font = Enum.Font.RobotoMono
+    keyHint.Text = "Hide UI: [RShift]"
+    keyHint.TextColor3 = Color3.fromRGB(88, 88, 98)
+    keyHint.TextSize = 10
+    keyHint.TextXAlignment = Enum.TextXAlignment.Left
+    keyHint.Parent = sidebar
 
     table.insert(connections, minimizeBtn.Activated:Connect(function()
         isMinimized = not isMinimized
-        mainFrame.Size = UDim2.new(0, 240, 0, if isMinimized then COLLAPSED_HEIGHT else getActiveFullHeight())
+        topDivider.Visible = not isMinimized
+        vDiv.Visible = not isMinimized
+        mainFrame.Size = UDim2.new(0, 636, 0, if isMinimized then 46 else 412)
         minimizeBtn.Text = if isMinimized then "+" else "-"
     end))
 
@@ -1768,231 +2296,311 @@ do
             )
         end
     end))
-end
 
--- Decal Pool Header + Mode Toggle + Clear Button
-local poolLabel = Instance.new("TextLabel")
-poolLabel.Size = UDim2.new(0, 92, 0, 18)
-poolLabel.Position = UDim2.new(0, 12, 0, 44)
-poolLabel.BackgroundTransparency = 1
-poolLabel.Font = Enum.Font.GothamMedium
-poolLabel.Text = "Decal Pool (1)"
-poolLabel.TextColor3 = Color3.fromRGB(175, 175, 190)
-poolLabel.TextSize = 12
-poolLabel.TextXAlignment = Enum.TextXAlignment.Left
-poolLabel.Parent = mainFrame
+    -- Tab Content Pages (Right Pane: X = 161..636, Y = 47..386 -> 475 x 339)
+    local function createTabPage(pageName, visible)
+        local page = Instance.new("ScrollingFrame")
+        page.Name = pageName
+        page.Size = UDim2.new(1, -161, 1, -73)
+        page.Position = UDim2.new(0, 161, 0, 47)
+        page.BackgroundTransparency = 1
+        page.BorderSizePixel = 0
+        page.ScrollBarThickness = 2
+        page.ScrollBarImageColor3 = ACCENT_VIOLET_DIM
+        page.CanvasSize = UDim2.new(0, 0, 0, 0)
+        page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        page.Visible = visible
+        page.Parent = mainFrame
 
-local poolModeBtn = Instance.new("TextButton")
-poolModeBtn.Size = UDim2.new(0, 68, 0, 18)
-poolModeBtn.Position = UDim2.new(1, -132, 0, 44)
-poolModeBtn.BackgroundColor3 = Color3.fromRGB(142, 68, 173)
-poolModeBtn.Font = Enum.Font.GothamBold
-poolModeBtn.Text = "RANDOM"
-poolModeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-poolModeBtn.TextSize = 10
-poolModeBtn.BorderSizePixel = 0
-poolModeBtn.Parent = mainFrame
-
-local clearPoolBtn = Instance.new("TextButton")
-clearPoolBtn.Size = UDim2.new(0, 48, 0, 18)
-clearPoolBtn.Position = UDim2.new(1, -60, 0, 44)
-clearPoolBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 56)
-clearPoolBtn.Font = Enum.Font.GothamBold
-clearPoolBtn.Text = "CLEAR"
-clearPoolBtn.TextColor3 = Color3.fromRGB(190, 190, 205)
-clearPoolBtn.TextSize = 10
-clearPoolBtn.BorderSizePixel = 0
-clearPoolBtn.Parent = mainFrame
-
--- Decal ID Input Box + Add Button
-local idBox = Instance.new("TextBox")
-idBox.Size = UDim2.new(1, -80, 0, 30)
-idBox.Position = UDim2.new(0, 12, 0, 66)
-idBox.BackgroundColor3 = Color3.fromRGB(34, 34, 42)
-idBox.Font = Enum.Font.Gotham
-idBox.Text = ""
-idBox.TextColor3 = Color3.fromRGB(255, 255, 255)
-idBox.PlaceholderText = "Paste ID(s) or URL..."
-idBox.PlaceholderColor3 = Color3.fromRGB(110, 110, 125)
-idBox.TextSize = 12
-idBox.ClearTextOnFocus = false
-idBox.Parent = mainFrame
-
-local addIdBtn = Instance.new("TextButton")
-addIdBtn.Size = UDim2.new(0, 50, 0, 30)
-addIdBtn.Position = UDim2.new(1, -62, 0, 66)
-addIdBtn.BackgroundColor3 = Color3.fromRGB(52, 152, 219)
-addIdBtn.Font = Enum.Font.GothamBold
-addIdBtn.Text = "+ ADD"
-addIdBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-addIdBtn.TextSize = 11
-addIdBtn.BorderSizePixel = 0
-addIdBtn.Parent = mainFrame
-
--- Scrollable Decal Pool List (with per-decal thumbnail + remove button)
-local poolScroll = Instance.new("ScrollingFrame")
-poolScroll.Name = "DecalPoolList"
-poolScroll.Size = UDim2.new(1, -24, 0, 104)
-poolScroll.Position = UDim2.new(0, 12, 0, 102)
-poolScroll.BackgroundColor3 = Color3.fromRGB(30, 30, 36)
-poolScroll.BorderSizePixel = 0
-poolScroll.ScrollBarThickness = 4
-poolScroll.ScrollBarImageColor3 = Color3.fromRGB(90, 90, 110)
-poolScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-poolScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-poolScroll.Parent = mainFrame
-
--- Manual Toggle Button
-local toggleBtn = Instance.new("TextButton")
-toggleBtn.Size = UDim2.new(1, -24, 0, 35)
-toggleBtn.Position = UDim2.new(0, 12, 0, 214)
-toggleBtn.BackgroundColor3 = Color3.fromRGB(46, 204, 113)
-toggleBtn.Font = Enum.Font.GothamBold
-toggleBtn.Text = "MANUAL: ACTIVE (CLICK TO STOP)"
-toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-toggleBtn.TextSize = 11
-toggleBtn.BorderSizePixel = 0
-toggleBtn.Parent = mainFrame
-
--- Spam + Reset Toggle Button
-local spamBtn = Instance.new("TextButton")
-spamBtn.Size = UDim2.new(1, -24, 0, 35)
-spamBtn.Position = UDim2.new(0, 12, 0, 255)
-spamBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 64)
-spamBtn.Font = Enum.Font.GothamBold
-spamBtn.Text = "SPAM + RESET: OFF"
-spamBtn.TextColor3 = Color3.fromRGB(235, 235, 240)
-spamBtn.TextSize = 12
-spamBtn.BorderSizePixel = 0
-spamBtn.Parent = mainFrame
-
--- Aim Target Mode Button (Mouse Cursor vs Random Spots)
-local aimModeBtn = Instance.new("TextButton")
-aimModeBtn.Size = UDim2.new(1, -24, 0, 35)
-aimModeBtn.Position = UDim2.new(0, 12, 0, 296)
-aimModeBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 64)
-aimModeBtn.Font = Enum.Font.GothamBold
-aimModeBtn.Text = "AIM: MOUSE CURSOR"
-aimModeBtn.TextColor3 = Color3.fromRGB(235, 235, 240)
-aimModeBtn.TextSize = 12
-aimModeBtn.BorderSizePixel = 0
-aimModeBtn.Parent = mainFrame
-
--- Single-Player Target Picker List (only shown when AIM: 1 PLAYER is active)
-local playerPickerScroll = Instance.new("ScrollingFrame")
-playerPickerScroll.Name = "PlayerPickerList"
-playerPickerScroll.Size = UDim2.new(1, -24, 0, 108)
-playerPickerScroll.Position = UDim2.new(0, 12, 0, 337)
-playerPickerScroll.BackgroundColor3 = Color3.fromRGB(30, 30, 36)
-playerPickerScroll.BorderSizePixel = 0
-playerPickerScroll.ScrollBarThickness = 4
-playerPickerScroll.ScrollBarImageColor3 = Color3.fromRGB(90, 90, 110)
-playerPickerScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-playerPickerScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-playerPickerScroll.Visible = false
-playerPickerScroll.Parent = mainFrame
-
--- FreeCam Toggle Button
-local freeCamBtn = Instance.new("TextButton")
-freeCamBtn.Size = UDim2.new(1, -24, 0, 35)
-freeCamBtn.Position = UDim2.new(0, 12, 0, 337)
-freeCamBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 64)
-freeCamBtn.Font = Enum.Font.GothamBold
-freeCamBtn.Text = "FREECAM: OFF"
-freeCamBtn.TextColor3 = Color3.fromRGB(235, 235, 240)
-freeCamBtn.TextSize = 12
-freeCamBtn.BorderSizePixel = 0
-freeCamBtn.Parent = mainFrame
-
--- TP Spray Anywhere Toggle Button
-local tpSprayBtn = Instance.new("TextButton")
-tpSprayBtn.Size = UDim2.new(1, -24, 0, 35)
-tpSprayBtn.Position = UDim2.new(0, 12, 0, 378)
-tpSprayBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 64)
-tpSprayBtn.Font = Enum.Font.GothamBold
-tpSprayBtn.Text = "TP SPRAY (INF RANGE): OFF"
-tpSprayBtn.TextColor3 = Color3.fromRGB(235, 235, 240)
-tpSprayBtn.TextSize = 11
-tpSprayBtn.BorderSizePixel = 0
-tpSprayBtn.Parent = mainFrame
-
--- Overlap Mode Toggle Button
-local overlapBtn = Instance.new("TextButton")
-overlapBtn.Size = UDim2.new(1, -24, 0, 35)
-overlapBtn.Position = UDim2.new(0, 12, 0, 419)
-overlapBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 64)
-overlapBtn.Font = Enum.Font.GothamBold
-overlapBtn.Text = "OVERLAP: OFF (NO TOUCH)"
-overlapBtn.TextColor3 = Color3.fromRGB(235, 235, 240)
-overlapBtn.TextSize = 11
-overlapBtn.BorderSizePixel = 0
-overlapBtn.Parent = mainFrame
-
--- Status Feedback Label
-local statusLabel = Instance.new("TextLabel")
-statusLabel.Size = UDim2.new(1, -24, 0, 40)
-statusLabel.Position = UDim2.new(0, 12, 0, 461)
-statusLabel.BackgroundTransparency = 1
-statusLabel.Font = Enum.Font.Gotham
-statusLabel.Text = "Ready - Click / E | RightShift hides UI"
-statusLabel.TextColor3 = Color3.fromRGB(150, 150, 165)
-statusLabel.TextSize = 11
-
-do
-    local function addCorner(parent, r)
-        local c = Instance.new("UICorner")
-        c.CornerRadius = UDim.new(0, r)
-        c.Parent = parent
-    end
-    local function addStroke(parent, col, thick)
-        local s = Instance.new("UIStroke")
-        s.Color = col
-        s.Thickness = thick
-        s.Parent = parent
-    end
-    local function addListAndPadding(scroll)
         local pad = Instance.new("UIPadding")
-        pad.PaddingTop = UDim.new(0, 4)
-        pad.PaddingBottom = UDim.new(0, 4)
-        pad.PaddingLeft = UDim.new(0, 4)
-        pad.PaddingRight = UDim.new(0, 6)
-        pad.Parent = scroll
-        local lay = Instance.new("UIListLayout")
-        lay.Padding = UDim.new(0, 4)
-        lay.SortOrder = Enum.SortOrder.LayoutOrder
-        lay.Parent = scroll
+        pad.PaddingTop = UDim.new(0, 10)
+        pad.PaddingBottom = UDim.new(0, 10)
+        pad.PaddingLeft = UDim.new(0, 12)
+        pad.PaddingRight = UDim.new(0, 12)
+        pad.Parent = page
+
+        local leftCol = Instance.new("Frame")
+        leftCol.Name = "LeftColumn"
+        leftCol.Size = UDim2.new(0.5, -6, 0, 0)
+        leftCol.Position = UDim2.new(0, 0, 0, 0)
+        leftCol.AutomaticSize = Enum.AutomaticSize.Y
+        leftCol.BackgroundTransparency = 1
+        leftCol.Parent = page
+        local lLay = Instance.new("UIListLayout")
+        lLay.Padding = UDim.new(0, 10)
+        lLay.SortOrder = Enum.SortOrder.LayoutOrder
+        lLay.Parent = leftCol
+
+        local rightCol = Instance.new("Frame")
+        rightCol.Name = "RightColumn"
+        rightCol.Size = UDim2.new(0.5, -6, 0, 0)
+        rightCol.Position = UDim2.new(0.5, 6, 0, 0)
+        rightCol.AutomaticSize = Enum.AutomaticSize.Y
+        rightCol.BackgroundTransparency = 1
+        rightCol.Parent = page
+        local rLay = Instance.new("UIListLayout")
+        rLay.Padding = UDim.new(0, 10)
+        rLay.SortOrder = Enum.SortOrder.LayoutOrder
+        rLay.Parent = rightCol
+
+        return page, leftCol, rightCol
     end
 
-    addCorner(poolModeBtn, 5)
-    addCorner(clearPoolBtn, 5)
-    addCorner(idBox, 6)
-    addStroke(idBox, Color3.fromRGB(60, 60, 75), 1)
-    addCorner(addIdBtn, 6)
-    addCorner(poolScroll, 7)
-    addStroke(poolScroll, Color3.fromRGB(48, 48, 60), 1)
-    addListAndPadding(poolScroll)
+    local sPage, sLeft, sRight = createTabPage("SprayPage", true)
+    boombox.sprayPage = sPage
 
-    addCorner(toggleBtn, 8)
-    addCorner(spamBtn, 8)
-    addCorner(aimModeBtn, 8)
+    local bPage, bLeft, bRight = createTabPage("BoomboxPage", false)
+    boombox.boomboxPage = bPage
 
-    addCorner(playerPickerScroll, 7)
-    addStroke(playerPickerScroll, Color3.fromRGB(52, 108, 205), 1)
+    -- ==========================================
+    -- TAB 1: SPRAY PAINT GROUPBOXES
+    -- ==========================================
+    local _, sprayBody, _, sprayState = createGroupbox(sLeft, "SprayAutomationBox", "Spray Settings", 162, 1)
+    boombox.sprayGroupBox = sprayState
+
+    boombox.toggles.manual = mountPillToggle(toggleBtn, sprayBody, 0, "Manual Spray (Click/E)")
+    boombox.toggles.spam = mountPillToggle(spamBtn, sprayBody, 30, "Spam + Reset")
+    local aimValLbl = mountSelector(aimModeBtn, sprayBody, 64, "Spam Aim Target")
+    boombox.selectors.aim = aimValLbl
+
+    playerPickerScroll.Name = "PlayerPickerList"
+    playerPickerScroll.Size = UDim2.new(1, 0, 0, 88)
+    playerPickerScroll.Position = UDim2.new(0, 0, 0, 118)
+    playerPickerScroll.BackgroundColor3 = Color3.fromRGB(7, 7, 9)
+    playerPickerScroll.BorderSizePixel = 0
+    playerPickerScroll.ScrollBarThickness = 2
+    playerPickerScroll.ScrollBarImageColor3 = ACCENT_VIOLET_DIM
+    playerPickerScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    playerPickerScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    playerPickerScroll.Visible = false
+    playerPickerScroll.Parent = sprayBody
+    addCorner(playerPickerScroll, 3)
+    addStroke(playerPickerScroll, BORDER_CTRL, 1)
     addListAndPadding(playerPickerScroll)
 
-    addCorner(freeCamBtn, 8)
-    addCorner(tpSprayBtn, 8)
-    addCorner(overlapBtn, 8)
-end
-statusLabel.TextWrapped = true
-statusLabel.Parent = mainFrame
+    local _, camBody = createGroupbox(sLeft, "PlacementBox", "Camera & Placement", 136, 2)
+    boombox.toggles.freeCam = mountPillToggle(freeCamBtn, camBody, 0, "FreeCam (RMB + WASD)")
+    boombox.toggles.tpSpray = mountPillToggle(tpSprayBtn, camBody, 30, "TP Spray (Inf Range)")
+    boombox.toggles.overlap = mountPillToggle(overlapBtn, camBody, 60, "Allow Decal Overlap")
+
+    -- Right Column: Decal Pool Groupbox
+    local poolCard, poolBody, poolHeaderLbl = createGroupbox(sRight, "DecalPoolCard", "Decal Pool (1)", 308, 1)
+    boombox.decalPoolCard = poolCard
+    poolLabel = poolHeaderLbl
+
+    local poolModeVal = mountSelector(poolModeBtn, poolBody, 0, "Selection Order")
+    boombox.selectors.poolMode = poolModeVal
+
+    idBox.Size = UDim2.new(1, -56, 0, 26)
+    idBox.Position = UDim2.new(0, 0, 0, 54)
+    idBox.BackgroundColor3 = BG_CTRL
+    idBox.Font = Enum.Font.RobotoMono
+    idBox.Text = ""
+    idBox.TextColor3 = Color3.fromRGB(238, 238, 245)
+    idBox.PlaceholderText = "Decal ID / URL..."
+    idBox.PlaceholderColor3 = Color3.fromRGB(108, 108, 120)
+    idBox.TextSize = 11
+    idBox.TextXAlignment = Enum.TextXAlignment.Left
+    idBox.ClearTextOnFocus = false
+    idBox.BorderSizePixel = 0
+    idBox.Parent = poolBody
+    addCorner(idBox, 3)
+    addStroke(idBox, BORDER_CTRL, 1)
+
+    local idPad = Instance.new("UIPadding")
+    idPad.PaddingLeft = UDim.new(0, 8)
+    idPad.PaddingRight = UDim.new(0, 6)
+    idPad.Parent = idBox
+
+    addIdBtn.Size = UDim2.new(0, 50, 0, 26)
+    addIdBtn.Position = UDim2.new(1, -50, 0, 54)
+    addIdBtn.Parent = poolBody
+    styleActionButton(addIdBtn, "+ Add")
+
+    clearPoolBtn.Size = UDim2.new(1, 0, 0, 24)
+    clearPoolBtn.Position = UDim2.new(0, 0, 0, 86)
+    clearPoolBtn.Parent = poolBody
+    styleActionButton(clearPoolBtn, "Clear Decal Pool")
+
+    poolScroll.Name = "DecalPoolList"
+    poolScroll.Size = UDim2.new(1, 0, 1, -116)
+    poolScroll.Position = UDim2.new(0, 0, 0, 116)
+    poolScroll.BackgroundColor3 = Color3.fromRGB(7, 7, 9)
+    poolScroll.BorderSizePixel = 0
+    poolScroll.ScrollBarThickness = 2
+    poolScroll.ScrollBarImageColor3 = ACCENT_VIOLET_DIM
+    poolScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    poolScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    poolScroll.Parent = poolBody
+    addCorner(poolScroll, 3)
+    addStroke(poolScroll, BORDER_DARK, 1)
+    addListAndPadding(poolScroll)
+
+    -- ==========================================
+    -- TAB 2: BOOMBOX GROUPBOXES
+    -- ==========================================
+    local nowCard, nowBody = createGroupbox(bLeft, "NowPlayingCard", "Boombox Player", 138, 1)
+    boombox.strokes.nowCard = nowCard:FindFirstChildOfClass("UIStroke")
+
+    local nowBadge = Instance.new("TextLabel")
+    nowBadge.Size = UDim2.new(1, 0, 0, 14)
+    nowBadge.Position = UDim2.new(0, 0, 0, 0)
+    nowBadge.BackgroundTransparency = 1
+    nowBadge.Font = Enum.Font.RobotoMono
+    nowBadge.Text = "Status: Idle"
+    nowBadge.TextColor3 = Color3.fromRGB(138, 138, 152)
+    nowBadge.TextSize = 11
+    nowBadge.TextXAlignment = Enum.TextXAlignment.Left
+    nowBadge.Parent = nowBody
+    boombox.nowBadge = nowBadge
+
+    local nowTitle = Instance.new("TextLabel")
+    nowTitle.Size = UDim2.new(1, 0, 0, 34)
+    nowTitle.Position = UDim2.new(0, 0, 0, 18)
+    nowTitle.BackgroundTransparency = 1
+    nowTitle.Font = Enum.Font.RobotoMono
+    nowTitle.Text = "Select or paste an Audio ID"
+    nowTitle.TextColor3 = Color3.fromRGB(235, 235, 244)
+    nowTitle.TextSize = 11
+    nowTitle.TextXAlignment = Enum.TextXAlignment.Left
+    nowTitle.TextYAlignment = Enum.TextYAlignment.Top
+    nowTitle.TextWrapped = true
+    nowTitle.TextTruncate = Enum.TextTruncate.AtEnd
+    nowTitle.Parent = nowBody
+    boombox.nowTitle = nowTitle
+
+    local bbPlay = Instance.new("TextButton")
+    bbPlay.Name = "BoomboxPlayBtn"
+    bbPlay.Size = UDim2.new(1, 0, 0, 28)
+    bbPlay.Position = UDim2.new(0, 0, 0, 58)
+    bbPlay.Parent = nowBody
+    boombox.strokes.bbPlay = styleActionButton(bbPlay, "Play Selected Audio")
+    boombox.playBtn = bbPlay
+
+    local _, bbSetBody = createGroupbox(bLeft, "BoomboxSettingsBox", "Audio Settings", 160, 2)
+
+    local bbAuto = Instance.new("TextButton")
+    bbAuto.Name = "BoomboxAutoBtn"
+    boombox.toggles.bbAuto = mountPillToggle(bbAuto, bbSetBody, 0, "Auto-Replay Respawn")
+    boombox.autoBtn = bbAuto
+
+    local bbMode = Instance.new("TextButton")
+    bbMode.Name = "BoomboxModeBtn"
+    local bbModeVal = mountSelector(bbMode, bbSetBody, 32, "Respawn Track Order")
+    boombox.selectors.bbMode = bbModeVal
+    boombox.modeBtn = bbMode
+
+    local bbChk = Instance.new("TextButton")
+    bbChk.Name = "BoomboxCheckBtn"
+    bbChk.Size = UDim2.new(0.5, -4, 0, 26)
+    bbChk.Position = UDim2.new(0, 0, 0, 86)
+    bbChk.Parent = bbSetBody
+    styleActionButton(bbChk, "Check Banned")
+    boombox.checkBtn = bbChk
+
+    local bbImp = Instance.new("TextButton")
+    bbImp.Name = "BoomboxImportBtn"
+    bbImp.Size = UDim2.new(0.5, -4, 0, 26)
+    bbImp.Position = UDim2.new(0.5, 4, 0, 86)
+    bbImp.Parent = bbSetBody
+    styleActionButton(bbImp, "Import MM2")
+    boombox.importBtn = bbImp
+
+    -- Right Column: Saved Tracks Groupbox
+    local _, tracksBody, tracksHdrLbl = createGroupbox(bRight, "BoomboxTracksCard", "Saved Tracks (0)", 308, 1)
+    boombox.tracksLabel = tracksHdrLbl
+
+    local bbBox = Instance.new("TextBox")
+    bbBox.Name = "BoomboxAudioBox"
+    bbBox.Size = UDim2.new(1, -56, 0, 26)
+    bbBox.Position = UDim2.new(0, 0, 0, 0)
+    bbBox.BackgroundColor3 = BG_CTRL
+    bbBox.Font = Enum.Font.RobotoMono
+    bbBox.PlaceholderText = "Audio ID / URL..."
+    bbBox.PlaceholderColor3 = Color3.fromRGB(108, 108, 120)
+    bbBox.Text = ""
+    bbBox.TextColor3 = Color3.fromRGB(238, 238, 245)
+    bbBox.TextSize = 11
+    bbBox.TextXAlignment = Enum.TextXAlignment.Left
+    bbBox.ClearTextOnFocus = false
+    bbBox.BorderSizePixel = 0
+    bbBox.Parent = tracksBody
+    addCorner(bbBox, 3)
+    addStroke(bbBox, BORDER_CTRL, 1)
+    boombox.box = bbBox
+
+    local bbBoxPad = Instance.new("UIPadding")
+    bbBoxPad.PaddingLeft = UDim.new(0, 8)
+    bbBoxPad.PaddingRight = UDim.new(0, 6)
+    bbBoxPad.Parent = bbBox
+
+    local bbAdd = Instance.new("TextButton")
+    bbAdd.Name = "BoomboxAddBtn"
+    bbAdd.Size = UDim2.new(0, 50, 0, 26)
+    bbAdd.Position = UDim2.new(1, -50, 0, 0)
+    bbAdd.Parent = tracksBody
+    styleActionButton(bbAdd, "+ Add")
+    boombox.addBtn = bbAdd
+
+    local bbClr = Instance.new("TextButton")
+    bbClr.Name = "BoomboxClearBtn"
+    bbClr.Size = UDim2.new(1, 0, 0, 24)
+    bbClr.Position = UDim2.new(0, 0, 0, 32)
+    bbClr.Parent = tracksBody
+    styleActionButton(bbClr, "Clear Saved Tracks")
+    boombox.clearBtn = bbClr
+
+    local bbScroll = Instance.new("ScrollingFrame")
+    bbScroll.Name = "BoomboxTrackList"
+    bbScroll.Size = UDim2.new(1, 0, 1, -62)
+    bbScroll.Position = UDim2.new(0, 0, 0, 62)
+    bbScroll.BackgroundColor3 = Color3.fromRGB(7, 7, 9)
+    bbScroll.BorderSizePixel = 0
+    bbScroll.ScrollBarThickness = 2
+    bbScroll.ScrollBarImageColor3 = ACCENT_VIOLET_DIM
+    bbScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    bbScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    bbScroll.Parent = tracksBody
+    addCorner(bbScroll, 3)
+    addStroke(bbScroll, BORDER_DARK, 1)
+    addListAndPadding(bbScroll)
+    boombox.scroll = bbScroll
+
+    -- Full-Width Obsidian Bottom Footer Bar (26px tall)
+    local sBar = Instance.new("Frame")
+    sBar.Name = "StatusBar"
+    sBar.Size = UDim2.new(1, 0, 0, 26)
+    sBar.Position = UDim2.new(0, 0, 1, -26)
+    sBar.BackgroundColor3 = Color3.fromRGB(11, 11, 14)
+    sBar.BorderSizePixel = 0
+    sBar.Parent = mainFrame
+    boombox.statusBar = sBar
+
+    local sBarDiv = Instance.new("Frame")
+    sBarDiv.Size = UDim2.new(1, 0, 0, 1)
+    sBarDiv.Position = UDim2.new(0, 0, 0, 0)
+    sBarDiv.BackgroundColor3 = BORDER_DARK
+    sBarDiv.BorderSizePixel = 0
+    sBarDiv.Parent = sBar
+
+    statusLabel.Size = UDim2.new(1, -24, 1, 0)
+    statusLabel.Position = UDim2.new(0, 12, 0, 0)
+    statusLabel.BackgroundTransparency = 1
+    statusLabel.Font = Enum.Font.RobotoMono
+    statusLabel.Text = "Bypass Hub  |  Ready - Click / E"
+    statusLabel.TextColor3 = Color3.fromRGB(145, 145, 156)
+    statusLabel.TextSize = 11
+    statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Center
+    statusLabel.Parent = sBar
+end)()
 
 local function setStatus(text, color, fromCooldownTicker)
     if not fromCooldownTicker then
         cooldownLoopToken += 1
     end
-    statusLabel.Text = text
-    statusLabel.TextColor3 = color or Color3.fromRGB(150, 150, 165)
+    statusLabel.Text = "Bypass Hub  |  " .. tostring(text)
+    statusLabel.TextColor3 = color or Color3.fromRGB(145, 145, 156)
 end
 
 -- Decal Pool UI Rendering & Persistence
@@ -2003,9 +2611,19 @@ local function syncPoolAttribute()
     for i, id in ipairs(decalPool) do
         parts[i] = tostring(id)
     end
+    local bbParts = table.create(#boombox.pool)
+    for i, id in ipairs(boombox.pool) do
+        bbParts[i] = tostring(id)
+    end
+    screenGui:SetAttribute("ActiveTab", boombox.activeTab)
     screenGui:SetAttribute("DecalPoolCsv", table.concat(parts, ","))
     screenGui:SetAttribute("PoolMode", poolMode)
     screenGui:SetAttribute("SelectedDecalId", selectedDecalId or 0)
+    screenGui:SetAttribute("BoomboxPoolCsv", table.concat(bbParts, ","))
+    screenGui:SetAttribute("BoomboxPoolMode", boombox.poolMode)
+    screenGui:SetAttribute("BoomboxAudioId", boombox.audioId or 0)
+    screenGui:SetAttribute("BoomboxActive", boombox.active)
+    screenGui:SetAttribute("BoomboxAutoReplay", boombox.autoReplay)
 
     if typeof(writefile) == "function" then
         local encOk, payload = pcall(function()
@@ -2013,6 +2631,11 @@ local function syncPoolAttribute()
                 decalPool = decalPool,
                 poolMode = poolMode,
                 selectedDecalId = selectedDecalId,
+                boomboxPool = boombox.pool,
+                boomboxPoolMode = boombox.poolMode,
+                boomboxAudioId = boombox.audioId,
+                boomboxAutoReplay = boombox.autoReplay,
+                boomboxNames = boombox.names,
             })
         end)
         if encOk and type(payload) == "string" then
@@ -2025,35 +2648,40 @@ local function syncPoolAttribute()
 end
 
 local function updatePoolModeVisual()
-    if poolMode == "RANDOM" then
-        poolModeBtn.Text = "RANDOM"
-        poolModeBtn.BackgroundColor3 = Color3.fromRGB(142, 68, 173)
-    elseif poolMode == "ORDER" then
-        poolModeBtn.Text = "IN ORDER"
-        poolModeBtn.BackgroundColor3 = Color3.fromRGB(41, 128, 185)
-    else
-        poolModeBtn.Text = "SINGLE"
-        poolModeBtn.BackgroundColor3 = Color3.fromRGB(39, 174, 96)
+    if boombox.selectors.poolMode then
+        if poolMode == "RANDOM" then
+            boombox.selectors.poolMode.Text = "Random"
+        elseif poolMode == "ORDER" then
+            boombox.selectors.poolMode.Text = "In Order"
+        else
+            boombox.selectors.poolMode.Text = "Single Decal"
+        end
     end
 end
 
 local function refreshPoolRowStyles()
     local activeTarget = if poolMode == "SINGLE" then selectedDecalId else lastSprayedId
+    local q = boombox.searchQuery
     for id, refs in pairs(poolRowRefs) do
         local isCurrent = (id == activeTarget)
         local isLockedSingle = (poolMode == "SINGLE" and id == selectedDecalId)
         if refs.row and refs.row.Parent then
+            refs.row.Visible = (q == "" or tostring(id):find(q, 1, true) ~= nil)
             refs.row.BackgroundColor3 = if isLockedSingle
-                then Color3.fromRGB(36, 52, 42)
-                else Color3.fromRGB(38, 38, 46)
+                then Color3.fromRGB(20, 16, 32)
+                else Color3.fromRGB(13, 13, 16)
         end
         if refs.stroke and refs.stroke.Parent then
-            refs.stroke.Transparency = if isLockedSingle then 0 else 1
+            refs.stroke.Transparency = 0
+            refs.stroke.Color = if isLockedSingle
+                then Color3.fromRGB(125, 85, 255)
+                elseif isCurrent then Color3.fromRGB(72, 58, 132)
+                else Color3.fromRGB(24, 24, 30)
         end
         if refs.label and refs.label.Parent then
             refs.label.TextColor3 = if isCurrent
-                then Color3.fromRGB(46, 204, 113)
-                else Color3.fromRGB(225, 225, 235)
+                then Color3.fromRGB(186, 164, 255)
+                else Color3.fromRGB(212, 212, 222)
         end
     end
 end
@@ -2103,9 +2731,9 @@ renderDecalPool = function()
         local emptyLbl = Instance.new("TextLabel")
         emptyLbl.Size = UDim2.new(1, 0, 0, 92)
         emptyLbl.BackgroundTransparency = 1
-        emptyLbl.Font = Enum.Font.Gotham
-        emptyLbl.Text = "No decals queued.\nPaste ID(s) above & click + ADD."
-        emptyLbl.TextColor3 = Color3.fromRGB(115, 115, 130)
+        emptyLbl.Font = Enum.Font.RobotoMono
+        emptyLbl.Text = "No decals queued.\nPaste ID(s) above & click + Add."
+        emptyLbl.TextColor3 = Color3.fromRGB(100, 100, 112)
         emptyLbl.TextSize = 11
         emptyLbl.Parent = poolScroll
         return
@@ -2115,41 +2743,42 @@ renderDecalPool = function()
         local row = Instance.new("Frame")
         row.Name = "DecalRow_" .. tostring(decalId)
         row.LayoutOrder = i
-        row.Size = UDim2.new(1, 0, 0, 28)
-        row.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
+        row.Size = UDim2.new(1, 0, 0, 26)
+        row.BackgroundColor3 = Color3.fromRGB(13, 13, 16)
         row.BorderSizePixel = 0
         row.Parent = poolScroll
 
         local rowCorner = Instance.new("UICorner")
-        rowCorner.CornerRadius = UDim.new(0, 5)
+        rowCorner.CornerRadius = UDim.new(0, 2)
         rowCorner.Parent = row
 
         local rowStroke = Instance.new("UIStroke")
-        rowStroke.Color = Color3.fromRGB(46, 204, 113)
+        rowStroke.Color = Color3.fromRGB(24, 24, 30)
         rowStroke.Thickness = 1
-        rowStroke.Transparency = 1
+        rowStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        rowStroke.LineJoinMode = Enum.LineJoinMode.Miter
         rowStroke.Parent = row
 
         local thumb = Instance.new("ImageLabel")
-        thumb.Size = UDim2.new(0, 22, 0, 22)
-        thumb.Position = UDim2.new(0, 3, 0.5, -11)
-        thumb.BackgroundColor3 = Color3.fromRGB(26, 26, 32)
+        thumb.Size = UDim2.new(0, 20, 0, 20)
+        thumb.Position = UDim2.new(0, 3, 0.5, -10)
+        thumb.BackgroundColor3 = Color3.fromRGB(6, 6, 8)
         thumb.Image = ("rbxthumb://type=Asset&id=%d&w=150&h=150"):format(decalId)
         thumb.BorderSizePixel = 0
         thumb.Parent = row
 
         local thumbCorner = Instance.new("UICorner")
-        thumbCorner.CornerRadius = UDim.new(0, 4)
+        thumbCorner.CornerRadius = UDim.new(0, 2)
         thumbCorner.Parent = thumb
 
         local idLbl = Instance.new("TextLabel")
-        idLbl.Size = UDim2.new(1, -58, 1, 0)
-        idLbl.Position = UDim2.new(0, 30, 0, 0)
+        idLbl.Size = UDim2.new(1, -56, 1, 0)
+        idLbl.Position = UDim2.new(0, 29, 0, 0)
         idLbl.BackgroundTransparency = 1
-        idLbl.Font = Enum.Font.GothamMedium
+        idLbl.Font = Enum.Font.RobotoMono
         idLbl.Text = tostring(decalId)
-        idLbl.TextColor3 = Color3.fromRGB(225, 225, 235)
-        idLbl.TextSize = 12
+        idLbl.TextColor3 = Color3.fromRGB(212, 212, 222)
+        idLbl.TextSize = 11
         idLbl.TextXAlignment = Enum.TextXAlignment.Left
         idLbl.TextTruncate = Enum.TextTruncate.AtEnd
         idLbl.Parent = row
@@ -2157,7 +2786,7 @@ renderDecalPool = function()
         -- Click any row to lock directly onto that single Decal ID
         local selectBtn = Instance.new("TextButton")
         selectBtn.Name = "SelectDecalBtn"
-        selectBtn.Size = UDim2.new(1, -28, 1, 0)
+        selectBtn.Size = UDim2.new(1, -26, 1, 0)
         selectBtn.Position = UDim2.new(0, 0, 0, 0)
         selectBtn.BackgroundTransparency = 1
         selectBtn.Text = ""
@@ -2170,22 +2799,22 @@ renderDecalPool = function()
             updatePoolModeVisual()
             syncPoolAttribute()
             refreshPoolRowStyles()
-            setStatus("Single Decal selected: " .. tostring(decalId), Color3.fromRGB(46, 204, 113))
+            setStatus("Single Decal selected: " .. tostring(decalId), Color3.fromRGB(110, 238, 162))
         end)
 
         local remBtn = Instance.new("TextButton")
-        remBtn.Size = UDim2.new(0, 22, 0, 22)
-        remBtn.Position = UDim2.new(1, -25, 0.5, -11)
-        remBtn.BackgroundColor3 = Color3.fromRGB(58, 42, 46)
-        remBtn.Font = Enum.Font.GothamBold
+        remBtn.Size = UDim2.new(0, 20, 0, 20)
+        remBtn.Position = UDim2.new(1, -23, 0.5, -10)
+        remBtn.BackgroundColor3 = Color3.fromRGB(22, 14, 16)
+        remBtn.Font = Enum.Font.RobotoMono
         remBtn.Text = "x"
-        remBtn.TextColor3 = Color3.fromRGB(235, 110, 110)
-        remBtn.TextSize = 12
+        remBtn.TextColor3 = Color3.fromRGB(215, 102, 102)
+        remBtn.TextSize = 11
         remBtn.BorderSizePixel = 0
         remBtn.Parent = row
 
         local remCorner = Instance.new("UICorner")
-        remCorner.CornerRadius = UDim.new(0, 4)
+        remCorner.CornerRadius = UDim.new(0, 2)
         remCorner.Parent = remBtn
 
         remBtn.Activated:Connect(function()
@@ -2651,7 +3280,8 @@ local function sprayAtMouse()
         return false
     end
 
-    local surfaceCFrame, err = getTargetSurfaceCFrame()
+    -- Manual spray always targets the mouse cursor, independent of Spam Aim Target
+    local surfaceCFrame, err = raycastFromMouse()
     if not surfaceCFrame then
         setStatus(err or "No valid surface", Color3.fromRGB(241, 196, 15))
         return false
@@ -2845,6 +3475,784 @@ local function spamCycleForCharacter(char, token)
     end
 end
 
+-- Boombox Audio & Tab Controller (MM2 Remotes.Inventory.PlaySong)
+function boombox.getRemote()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local inv = remotes and remotes:FindFirstChild("Inventory")
+    local playSong = inv and inv:FindFirstChild("PlaySong")
+    if playSong and playSong:IsA("RemoteEvent") then
+        return playSong
+    end
+    return nil
+end
+
+function boombox.getRadioSound(char)
+    local c = char or LocalPlayer.Character
+    local radio = c and c:FindFirstChild("Radio")
+    local sound = radio and radio:FindFirstChild("Sound")
+    if sound and sound:IsA("Sound") then
+        return sound
+    end
+    return nil
+end
+
+function boombox.formatUrl(audioId)
+    return "https://www.roblox.com/asset/?id=" .. tostring(audioId)
+end
+
+function boombox.getDisplayTitle(audioId)
+    if not audioId then
+        return "Select or paste an Audio ID"
+    end
+    local cached = boombox.names[tostring(audioId)]
+    if cached and #cached > 0 then
+        return cached .. " (" .. tostring(audioId) .. ")"
+    end
+    return "Audio #" .. tostring(audioId)
+end
+
+function boombox.updateHeaderDot()
+    if not boombox.headerDot then return end
+    if isSpamming then
+        boombox.headerDot.BackgroundColor3 = Color3.fromRGB(245, 158, 11)
+    elseif isEnabled then
+        boombox.headerDot.BackgroundColor3 = Color3.fromRGB(125, 85, 255)
+    else
+        boombox.headerDot.BackgroundColor3 = Color3.fromRGB(92, 92, 104)
+    end
+end
+
+function boombox.updateLayout()
+    local isBbTab = (boombox.activeTab == "BOOMBOX")
+    screenGui:SetAttribute("ActiveTab", boombox.activeTab)
+
+    if boombox.sprayPage then
+        boombox.sprayPage.Visible = not isBbTab
+    end
+    if boombox.boomboxPage then
+        boombox.boomboxPage.Visible = isBbTab
+    end
+
+    local brightViolet = Color3.fromRGB(138, 98, 255)
+    local dimViolet = Color3.fromRGB(108, 74, 218)
+
+    if boombox.sprayTabBtn and boombox.tabIcons.spray then
+        boombox.sprayTabBtn.BackgroundTransparency = if isBbTab then 1 else 0
+        boombox.tabIcons.spray.label.TextColor3 = if isBbTab then Color3.fromRGB(142, 142, 154) else Color3.fromRGB(242, 242, 248)
+        local ic = if isBbTab then dimViolet else brightViolet
+        for _, p in ipairs(boombox.tabIcons.spray.parts) do
+            p.inst[p.prop] = ic
+        end
+    end
+    if boombox.boomboxTabBtn and boombox.tabIcons.boombox then
+        boombox.boomboxTabBtn.BackgroundTransparency = if isBbTab then 0 else 1
+        boombox.tabIcons.boombox.label.Text = if boombox.active then "Boombox [ON]" else "Boombox"
+        boombox.tabIcons.boombox.label.TextColor3 = if isBbTab
+            then Color3.fromRGB(242, 242, 248)
+            elseif boombox.active then Color3.fromRGB(186, 164, 255)
+            else Color3.fromRGB(142, 142, 154)
+        local ic = if (isBbTab or boombox.active) then brightViolet else dimViolet
+        for _, p in ipairs(boombox.tabIcons.boombox.parts) do
+            p.inst[p.prop] = ic
+        end
+    end
+
+    local showPicker = (aimMode == "SINGLE_PLAYER")
+    if boombox.sprayGroupBox then
+        local expH = if showPicker then (162 + PICKER_EXTRA_HEIGHT) else 162
+        boombox.sprayGroupBox.expandedHeight = expH
+        if not boombox.sprayGroupBox.collapsed then
+            boombox.sprayGroupBox.box.Size = UDim2.new(1, 0, 0, expH)
+        end
+    end
+    if not isMinimized then
+        mainFrame.Size = UDim2.new(0, 636, 0, 412)
+    end
+end
+
+function boombox.setTab(tabName)
+    if tabName ~= "SPRAY" and tabName ~= "BOOMBOX" then return end
+    boombox.activeTab = tabName
+    if isMinimized then
+        isMinimized = false
+        if boombox.topDivider then boombox.topDivider.Visible = true end
+        if boombox.vDivider then boombox.vDivider.Visible = true end
+        if boombox.minimizeBtn then boombox.minimizeBtn.Text = "-" end
+    end
+    boombox.updateLayout()
+end
+
+function boombox.refreshRowStyles()
+    local q = boombox.searchQuery
+    for id, refs in pairs(boombox.rowRefs) do
+        local isSel = (boombox.audioId == id)
+        local isPlayingThis = (isSel and boombox.active)
+        local titleStr = (boombox.names[tostring(id)] or ""):lower()
+        local visible = (q == "" or tostring(id):find(q, 1, true) ~= nil or titleStr:find(q, 1, true) ~= nil)
+        if refs.row and refs.row.Parent then
+            refs.row.Visible = visible
+            refs.row.BackgroundColor3 = if isPlayingThis
+                then Color3.fromRGB(20, 16, 32)
+                elseif isSel then Color3.fromRGB(17, 17, 22)
+                else Color3.fromRGB(13, 13, 16)
+        end
+        if refs.stroke and refs.stroke.Parent then
+            refs.stroke.Color = if isPlayingThis
+                then Color3.fromRGB(125, 85, 255)
+                elseif isSel then Color3.fromRGB(82, 68, 148)
+                else Color3.fromRGB(24, 24, 30)
+            refs.stroke.Transparency = 0
+        end
+        if refs.title and refs.title.Parent then
+            refs.title.TextColor3 = if isPlayingThis
+                then Color3.fromRGB(196, 176, 255)
+                elseif isSel then Color3.fromRGB(244, 244, 250)
+                else Color3.fromRGB(205, 205, 216)
+        end
+    end
+end
+
+function boombox.updateVisuals()
+    screenGui:SetAttribute("BoomboxAudioId", boombox.audioId or 0)
+    screenGui:SetAttribute("BoomboxActive", boombox.active)
+    screenGui:SetAttribute("BoomboxAutoReplay", boombox.autoReplay)
+    screenGui:SetAttribute("BoomboxPoolMode", boombox.poolMode)
+
+    if boombox.nowBadge then
+        if boombox.active then
+            boombox.nowBadge.Text = "Status: Playing"
+            boombox.nowBadge.TextColor3 = Color3.fromRGB(178, 152, 255)
+        elseif boombox.audioId then
+            boombox.nowBadge.Text = "Status: Track Selected"
+            boombox.nowBadge.TextColor3 = Color3.fromRGB(185, 185, 202)
+        else
+            boombox.nowBadge.Text = "Status: Idle"
+            boombox.nowBadge.TextColor3 = Color3.fromRGB(128, 128, 142)
+        end
+    end
+    if boombox.strokes.nowCard then
+        boombox.strokes.nowCard.Color = if boombox.active
+            then Color3.fromRGB(98, 68, 198)
+            else Color3.fromRGB(26, 26, 32)
+    end
+    if boombox.nowTitle then
+        boombox.nowTitle.Text = boombox.getDisplayTitle(boombox.audioId)
+    end
+    if boombox.playBtn then
+        if boombox.active then
+            boombox.playBtn.Text = "Stop Boombox"
+            boombox.playBtn.BackgroundColor3 = Color3.fromRGB(26, 14, 18)
+            boombox.playBtn.TextColor3 = Color3.fromRGB(248, 134, 134)
+            if boombox.strokes.bbPlay then boombox.strokes.bbPlay.Color = Color3.fromRGB(184, 58, 66) end
+        else
+            boombox.playBtn.Text = "Play Selected Audio"
+            boombox.playBtn.BackgroundColor3 = Color3.fromRGB(19, 16, 28)
+            boombox.playBtn.TextColor3 = Color3.fromRGB(218, 204, 255)
+            if boombox.strokes.bbPlay then boombox.strokes.bbPlay.Color = Color3.fromRGB(125, 85, 255) end
+        end
+    end
+    if boombox.selectors.bbMode then
+        if boombox.poolMode == "SINGLE" then
+            boombox.selectors.bbMode.Text = "Single Track"
+        elseif boombox.poolMode == "ORDER" then
+            boombox.selectors.bbMode.Text = "In Order"
+        else
+            boombox.selectors.bbMode.Text = "Random Track"
+        end
+    end
+    if boombox.toggles.bbAuto then
+        boombox.toggles.bbAuto(boombox.autoReplay)
+    end
+    if boombox.checkBtn and not boombox.scanning then
+        boombox.checkBtn.Text = "Check Banned"
+    end
+    boombox.refreshRowStyles()
+    boombox.updateLayout()
+end
+
+function boombox.resolveTrackName(audioId)
+    local key = tostring(audioId)
+    if boombox.names[key] or boombox.fetchingNames[key] then
+        return
+    end
+    boombox.fetchingNames[key] = true
+    task.spawn(function()
+        local ok, info = pcall(function()
+            return game:GetService("MarketplaceService"):GetProductInfo(audioId)
+        end)
+        boombox.fetchingNames[key] = nil
+        if ok and type(info) == "table" and type(info.Name) == "string" and #info.Name > 0 then
+            local cleanName = (info.Name:gsub("[\r\n\t]+", " "):match("^%s*(.-)%s*$") or ""):sub(1, 48)
+            if #cleanName > 0 then
+                boombox.names[key] = cleanName
+                local refs = boombox.rowRefs[audioId]
+                if refs and refs.title and refs.title.Parent then
+                    refs.title.Text = cleanName
+                end
+                if boombox.audioId == audioId and boombox.nowTitle then
+                    boombox.nowTitle.Text = boombox.getDisplayTitle(audioId)
+                end
+                boombox.refreshRowStyles()
+                syncPoolAttribute()
+            end
+        end
+    end)
+end
+
+function boombox.renderPool()
+    if not boombox.scroll then return end
+    if boombox.audioId == nil or (#boombox.pool > 0 and not table.find(boombox.pool, boombox.audioId)) then
+        boombox.audioId = boombox.pool[1] or boombox.audioId
+    end
+    table.clear(boombox.rowRefs)
+    for _, ch in ipairs(boombox.scroll:GetChildren()) do
+        if ch:IsA("Frame") or ch:IsA("TextLabel") then
+            ch:Destroy()
+        end
+    end
+
+    local count = #boombox.pool
+    if boombox.tracksLabel then
+        boombox.tracksLabel.Text = string.format("Saved Tracks (%d)", count)
+    end
+
+    if count == 0 then
+        local emptyLbl = Instance.new("TextLabel")
+        emptyLbl.Size = UDim2.new(1, 0, 0, 96)
+        emptyLbl.BackgroundTransparency = 1
+        emptyLbl.Font = Enum.Font.RobotoMono
+        emptyLbl.Text = "No saved audio tracks.\nPaste Audio ID(s) or click Import MM2."
+        emptyLbl.TextColor3 = Color3.fromRGB(98, 98, 110)
+        emptyLbl.TextSize = 10
+        emptyLbl.Parent = boombox.scroll
+        boombox.updateVisuals()
+        syncPoolAttribute()
+        return
+    end
+
+    for i, trackId in ipairs(boombox.pool) do
+        local row = Instance.new("Frame")
+        row.Name = "TrackRow_" .. tostring(trackId)
+        row.LayoutOrder = i
+        row.Size = UDim2.new(1, 0, 0, 26)
+        row.BackgroundColor3 = Color3.fromRGB(13, 13, 16)
+        row.BorderSizePixel = 0
+        row.Parent = boombox.scroll
+
+        local rCorner = Instance.new("UICorner")
+        rCorner.CornerRadius = UDim.new(0, 3)
+        rCorner.Parent = row
+
+        local rStroke = Instance.new("UIStroke")
+        rStroke.Color = Color3.fromRGB(24, 24, 30)
+        rStroke.Thickness = 1
+        rStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        rStroke.Parent = row
+
+        local cachedName = boombox.names[tostring(trackId)]
+        local hasValidName = type(cachedName) == "string" and cachedName:match("%S") ~= nil
+        local titleLbl = Instance.new("TextLabel")
+        titleLbl.Size = UDim2.new(1, -98, 1, 0)
+        titleLbl.Position = UDim2.new(0, 8, 0, 0)
+        titleLbl.BackgroundTransparency = 1
+        titleLbl.Font = Enum.Font.RobotoMono
+        titleLbl.Text = if hasValidName then cachedName else ("Audio #" .. tostring(trackId))
+        titleLbl.TextColor3 = Color3.fromRGB(205, 205, 216)
+        titleLbl.TextSize = 11
+        titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+        titleLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        titleLbl.Parent = row
+
+        local idBadge = Instance.new("TextLabel")
+        idBadge.Size = UDim2.new(0, 62, 1, 0)
+        idBadge.Position = UDim2.new(1, -88, 0, 0)
+        idBadge.BackgroundTransparency = 1
+        idBadge.Font = Enum.Font.RobotoMono
+        idBadge.Text = tostring(trackId)
+        idBadge.TextColor3 = Color3.fromRGB(108, 108, 122)
+        idBadge.TextSize = 9
+        idBadge.TextXAlignment = Enum.TextXAlignment.Right
+        idBadge.TextTruncate = Enum.TextTruncate.AtEnd
+        idBadge.Parent = row
+
+        local selBtn = Instance.new("TextButton")
+        selBtn.Name = "PlayTrackBtn"
+        selBtn.Size = UDim2.new(1, -26, 1, 0)
+        selBtn.BackgroundTransparency = 1
+        selBtn.Text = ""
+        selBtn.Parent = row
+
+        selBtn.Activated:Connect(function()
+            boombox.orderIndex = i
+            if boombox.active and boombox.audioId == trackId then
+                boombox.stop(false)
+            else
+                boombox.play(trackId, LocalPlayer.Character, false)
+            end
+        end)
+
+        local remBtn = Instance.new("TextButton")
+        remBtn.Name = "RemoveTrackBtn"
+        remBtn.Size = UDim2.new(0, 20, 0, 20)
+        remBtn.Position = UDim2.new(1, -23, 0.5, -10)
+        remBtn.BackgroundColor3 = Color3.fromRGB(22, 14, 16)
+        remBtn.Font = Enum.Font.RobotoMono
+        remBtn.Text = "x"
+        remBtn.TextColor3 = Color3.fromRGB(215, 102, 102)
+        remBtn.TextSize = 11
+        remBtn.BorderSizePixel = 0
+        remBtn.Parent = row
+
+        local remCorner = Instance.new("UICorner")
+        remCorner.CornerRadius = UDim.new(0, 2)
+        remCorner.Parent = remBtn
+
+        remBtn.Activated:Connect(function()
+            local idx = table.find(boombox.pool, trackId)
+            if idx then
+                table.remove(boombox.pool, idx)
+                if boombox.audioId == trackId then
+                    if boombox.active then
+                        boombox.stop(true)
+                    end
+                    boombox.audioId = boombox.pool[1]
+                end
+                if boombox.orderIndex > #boombox.pool then
+                    boombox.orderIndex = 1
+                end
+                boombox.renderPool()
+                setStatus("Removed Audio ID " .. tostring(trackId))
+            end
+        end)
+
+        boombox.rowRefs[trackId] = { row = row, stroke = rStroke, title = titleLbl }
+        boombox.resolveTrackName(trackId)
+    end
+
+    boombox.updateVisuals()
+    syncPoolAttribute()
+end
+
+-- Verify an Audio ID is an unbanned, public/permitted Audio asset in MM2 (catches banned, archived, non-audio, and universe-locked private audios)
+function boombox.validateAudio(audioId)
+    local id = tonumber(audioId)
+    if not id or id <= 0 then
+        return "invalid", "invalid ID"
+    end
+    id = math.floor(id)
+    local key = tostring(id)
+    if boombox.validCache[key] == true then
+        return "valid", nil
+    elseif boombox.validCache[key] == false then
+        return "invalid", "banned / private / archived"
+    end
+
+    local okInfo, info = pcall(function()
+        return game:GetService("MarketplaceService"):GetProductInfo(id)
+    end)
+    if okInfo and type(info) == "table" then
+        if info.AssetTypeId and info.AssetTypeId ~= 3 then
+            boombox.validCache[key] = false
+            return "invalid", "not an audio asset"
+        end
+        if type(info.Name) == "string" then
+            if info.Name == "[ Content Deleted ]" then
+                boombox.validCache[key] = false
+                return "invalid", "content deleted / moderated"
+            end
+            if #info.Name > 0 then
+                boombox.names[key] = info.Name:gsub("[\r\n\t]+", " "):sub(1, 48)
+            end
+        end
+    end
+
+    local probe = Instance.new("Sound")
+    probe.Volume = 0
+    probe.SoundId = boombox.formatUrl(id)
+    probe.Parent = game:GetService("SoundService")
+
+    local finished = false
+    local fetchStatus = nil
+    task.spawn(function()
+        pcall(function()
+            game:GetService("ContentProvider"):PreloadAsync({ probe }, function(_, status)
+                fetchStatus = status
+            end)
+        end)
+        finished = true
+    end)
+
+    local deadline = os.clock() + 4.5
+    while not finished and not probe.IsLoaded and os.clock() < deadline do
+        task.wait(0.04)
+    end
+
+    local loaded = probe.IsLoaded and probe.TimeLength > 0
+    pcall(function()
+        probe:Destroy()
+    end)
+
+    if loaded or fetchStatus == Enum.AssetFetchStatus.Success then
+        boombox.validCache[key] = true
+        return "valid", nil
+    elseif not finished and fetchStatus == nil then
+        return "timeout", "timed out checking audio"
+    else
+        boombox.validCache[key] = false
+        return "invalid", "banned, private, or archived"
+    end
+end
+
+function boombox.validateBatch(idList, labelPrefix)
+    local total = #idList
+    if total == 0 then
+        return {}, 0, 0
+    end
+    local outcomes = table.create(total)
+    local nextIdx = 1
+    local doneCount = 0
+    local workerCount = math.min(8, total)
+    local workersLeft = workerCount
+
+    for _ = 1, workerCount do
+        task.spawn(function()
+            while true do
+                local myIdx = nextIdx
+                if myIdx > total then
+                    break
+                end
+                nextIdx += 1
+                local st = boombox.validateAudio(idList[myIdx])
+                outcomes[myIdx] = st
+                doneCount += 1
+                if labelPrefix and (doneCount == total or doneCount % 3 == 0) then
+                    setStatus(string.format("%s (%d/%d)...", labelPrefix, doneCount, total), Color3.fromRGB(168, 214, 255))
+                end
+            end
+            workersLeft -= 1
+        end)
+    end
+
+    while workersLeft > 0 do
+        task.wait(0.04)
+    end
+
+    local validIds = {}
+    local rejected = 0
+    local timeouts = 0
+    for i, id in ipairs(idList) do
+        if outcomes[i] == "valid" then
+            table.insert(validIds, id)
+        elseif outcomes[i] == "timeout" then
+            timeouts += 1
+        else
+            rejected += 1
+        end
+    end
+    return validIds, rejected, timeouts
+end
+
+function boombox.scanPool(silentIfClean)
+    if boombox.scanning then
+        if not silentIfClean then
+            setStatus("Audio check already running...", Color3.fromRGB(241, 196, 15))
+        end
+        return
+    end
+    if #boombox.pool == 0 then
+        if not silentIfClean then
+            setStatus("No tracks in list to check", Color3.fromRGB(142, 142, 156))
+        end
+        return
+    end
+    boombox.scanning = true
+    if boombox.checkBtn then
+        boombox.checkBtn.Text = "..."
+    end
+    task.spawn(function()
+        local snapshot = table.clone(boombox.pool)
+        local toCheck = {}
+        for _, id in ipairs(snapshot) do
+            if boombox.validCache[tostring(id)] == nil then
+                table.insert(toCheck, id)
+            end
+        end
+        if #toCheck > 0 then
+            boombox.validateBatch(toCheck, "Checking audios")
+        end
+
+        local removed = 0
+        local kept = {}
+        for _, id in ipairs(boombox.pool) do
+            -- Only remove definitively banned/private/archived/non-audio tracks (never remove on network timeout)
+            if boombox.validCache[tostring(id)] == false then
+                removed += 1
+            else
+                table.insert(kept, id)
+            end
+        end
+        boombox.pool = kept
+        if boombox.audioId and boombox.validCache[tostring(boombox.audioId)] == false then
+            if boombox.active then
+                boombox.stop(true)
+            end
+            boombox.audioId = boombox.pool[1]
+        end
+        if boombox.orderIndex > #boombox.pool then
+            boombox.orderIndex = 1
+        end
+        boombox.scanning = false
+        if boombox.checkBtn then
+            boombox.checkBtn.Text = "Check Banned"
+        end
+        boombox.renderPool()
+        if removed > 0 then
+            setStatus(
+                string.format("Removed %d banned/private audio(s) (%d playable kept)", removed, #boombox.pool),
+                Color3.fromRGB(241, 196, 15)
+            )
+        elseif not silentIfClean then
+            setStatus(
+                string.format("All %d saved audio(s) verified playable!", #boombox.pool),
+                Color3.fromRGB(110, 238, 162)
+            )
+        end
+    end)
+end
+
+function boombox.addTracksFromInput(rawText, playFirst)
+    local parsed = parseDecalIds(rawText)
+    if #parsed == 0 then
+        setStatus("Paste at least one valid Audio ID or URL", Color3.fromRGB(241, 196, 15))
+        return
+    end
+    task.spawn(function()
+        setStatus(
+            if #parsed == 1
+                then ("Verifying audio " .. tostring(parsed[1]) .. "...")
+                else string.format("Verifying %d audios...", #parsed),
+            Color3.fromRGB(168, 214, 255)
+        )
+        local validIds, rejected, timeouts = boombox.validateBatch(parsed, if #parsed > 1 then "Verifying audios" else nil)
+        if #validIds == 0 then
+            if timeouts > 0 and rejected == 0 then
+                setStatus("Audio check timed out — try again", Color3.fromRGB(241, 196, 15))
+            else
+                setStatus(
+                    if #parsed == 1
+                        then ("Blocked " .. tostring(parsed[1]) .. ": audio is banned, private, or not audio")
+                        else string.format("Blocked all %d ID(s) (banned, private, or archived)", rejected),
+                    Color3.fromRGB(244, 128, 128)
+                )
+            end
+            return
+        end
+
+        local added = 0
+        for _, id in ipairs(validIds) do
+            if not table.find(boombox.pool, id) then
+                table.insert(boombox.pool, id)
+                added += 1
+            end
+        end
+        if not boombox.audioId then
+            boombox.audioId = validIds[1]
+        end
+        boombox.renderPool()
+        if playFirst then
+            boombox.play(validIds[1], LocalPlayer.Character, false)
+            if rejected > 0 then
+                setStatus(
+                    string.format("Playing %s (blocked %d banned/private)", tostring(validIds[1]), rejected),
+                    Color3.fromRGB(110, 238, 162)
+                )
+            end
+        else
+            local msg = if added > 0
+                then string.format("Added %d playable track(s)", added)
+                else "Playable track(s) already in list"
+            if rejected > 0 then
+                msg = msg .. string.format(" (%d banned/private blocked)", rejected)
+            end
+            setStatus(msg, if added > 0 then Color3.fromRGB(110, 238, 162) else Color3.fromRGB(142, 142, 156))
+        end
+    end)
+end
+
+function boombox.importMm2RadioSongs()
+    task.spawn(function()
+        local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+        local extras = remotes and remotes:FindFirstChild("Extras")
+        local getData = extras and extras:FindFirstChild("GetData")
+        if not (getData and getData:IsA("RemoteFunction")) then
+            setStatus("MM2 RadioSongs remote not available", Color3.fromRGB(241, 196, 15))
+            return
+        end
+        setStatus("Fetching MM2 Radio songs...", Color3.fromRGB(168, 214, 255))
+        local ok, songs = pcall(function()
+            return getData:InvokeServer("RadioSongs")
+        end)
+        if not ok or type(songs) ~= "table" then
+            setStatus("Could not fetch MM2 Radio songs", Color3.fromRGB(241, 196, 15))
+            return
+        end
+        local candidates = {}
+        local seen = {}
+        for _, entry in pairs(songs) do
+            if type(entry) == "table" and entry.ID then
+                local ids = parseDecalIds(tostring(entry.ID))
+                local id = ids[1]
+                if id and not seen[id] then
+                    seen[id] = true
+                    if type(entry.Name) == "string" and #entry.Name > 0 then
+                        boombox.names[tostring(id)] = entry.Name:gsub("[\r\n\t]+", " "):sub(1, 48)
+                    end
+                    table.insert(candidates, id)
+                end
+            end
+        end
+        if #candidates == 0 then
+            setStatus("No songs saved in your MM2 Radio", Color3.fromRGB(142, 142, 156))
+            return
+        end
+        local validIds, rejected = boombox.validateBatch(candidates, "Filtering MM2 songs")
+        local added = 0
+        for _, id in ipairs(validIds) do
+            if not table.find(boombox.pool, id) then
+                table.insert(boombox.pool, id)
+                added += 1
+            end
+        end
+        boombox.renderPool()
+        local msg = if added > 0
+            then string.format("Imported %d working MM2 song(s)", added)
+            else "No new working MM2 songs found"
+        if rejected > 0 then
+            msg = msg .. string.format(" (%d banned/private skipped)", rejected)
+        end
+        setStatus(msg, if added > 0 then Color3.fromRGB(110, 238, 162) else Color3.fromRGB(241, 196, 15))
+    end)
+end
+
+function boombox.play(audioId, char, quiet)
+    local id = tonumber(audioId)
+    if not id or id <= 0 then
+        if not quiet then
+            setStatus("Select or paste a valid Boombox Audio ID first", Color3.fromRGB(241, 196, 15))
+        end
+        return false
+    end
+    local remote = boombox.getRemote()
+    if not remote then
+        if not quiet then
+            setStatus("PlaySong remote not found in ReplicatedStorage", Color3.fromRGB(231, 76, 60))
+        end
+        return false
+    end
+    id = math.floor(id)
+    local key = tostring(id)
+
+    if boombox.validCache[key] ~= true then
+        if not quiet then
+            setStatus("Checking audio " .. key .. "...", Color3.fromRGB(168, 214, 255))
+        end
+        local st, reason = boombox.validateAudio(id)
+        if st == "invalid" then
+            local idx = table.find(boombox.pool, id)
+            if idx then
+                table.remove(boombox.pool, idx)
+                if boombox.audioId == id then
+                    boombox.audioId = boombox.pool[1]
+                end
+                boombox.renderPool()
+            end
+            if not quiet then
+                setStatus("Blocked " .. key .. " (" .. tostring(reason or "banned/private") .. ")", Color3.fromRGB(244, 128, 128))
+            end
+            return false
+        end
+    end
+
+    boombox.audioId = id
+    boombox.active = true
+    if not table.find(boombox.pool, id) then
+        table.insert(boombox.pool, 1, id)
+        boombox.renderPool()
+    else
+        boombox.resolveTrackName(id)
+        boombox.updateVisuals()
+        syncPoolAttribute()
+    end
+
+    local url = boombox.formatUrl(id)
+    local sound = boombox.getRadioSound(char)
+    -- MM2 AudioService toggles the sound OFF if fired again with the same already-playing SoundId
+    if not (sound and sound.SoundId == url and sound.IsPlaying) then
+        remote:FireServer(url)
+    end
+    if not quiet then
+        if LocalPlayer:GetAttribute("Radio") == false then
+            setStatus("Sent Boombox " .. tostring(id) .. " (Radio gamepass not detected)", Color3.fromRGB(241, 196, 15))
+        else
+            setStatus("Playing: " .. boombox.getDisplayTitle(id), Color3.fromRGB(110, 238, 162))
+        end
+    end
+    return true
+end
+
+function boombox.stop(quiet)
+    boombox.active = false
+    boombox.playToken += 1
+    boombox.updateVisuals()
+    syncPoolAttribute()
+    local remote = boombox.getRemote()
+    local sound = boombox.getRadioSound()
+    if remote and sound and sound.IsPlaying and sound.SoundId ~= "" then
+        remote:FireServer(sound.SoundId)
+    end
+    if not quiet then
+        setStatus("Boombox stopped", Color3.fromRGB(142, 142, 156))
+    end
+end
+
+function boombox.pickNextReplayId()
+    local count = #boombox.pool
+    if count == 0 then
+        return boombox.audioId
+    end
+    if boombox.poolMode == "ORDER" then
+        boombox.orderIndex = (boombox.orderIndex % count) + 1
+        return boombox.pool[boombox.orderIndex]
+    elseif boombox.poolMode == "RANDOM" then
+        if count == 1 then
+            return boombox.pool[1]
+        end
+        return boombox.pool[rng:NextInteger(1, count)]
+    end
+    return boombox.audioId or boombox.pool[1]
+end
+
+function boombox.scheduleReplayForCharacter(char)
+    if not (boombox.active and boombox.autoReplay and (boombox.audioId or #boombox.pool > 0) and char) then
+        return
+    end
+    boombox.playToken += 1
+    local myTok = boombox.playToken
+    local nextId = boombox.pickNextReplayId()
+    if not nextId then return end
+    task.spawn(function()
+        local radio = char:WaitForChild("Radio", 4)
+        if not radio or myTok ~= boombox.playToken or not boombox.active or not boombox.autoReplay then
+            return
+        end
+        radio:WaitForChild("Sound", 4)
+        if myTok ~= boombox.playToken or not boombox.active or not boombox.autoReplay or not char.Parent then
+            return
+        end
+        boombox.play(nextId, char, true)
+    end)
+end
+
 table.insert(connections, LocalPlayer.CharacterAdded:Connect(function(newChar)
     lastSprayTool = nil
     lastConfirmedSprayTime = 0
@@ -2857,6 +4265,8 @@ table.insert(connections, LocalPlayer.CharacterAdded:Connect(function(newChar)
         attachCameraToCharacter(newChar)
     end
 
+    boombox.scheduleReplayForCharacter(newChar)
+
     if isSpamming then
         setFadeGuisVisible(false)
         applyNoLagUiFreeze(true)
@@ -2867,36 +4277,34 @@ end))
 
 local function updateToggleVisual()
     screenGui:SetAttribute("ManualEnabled", isEnabled)
-    if isEnabled then
-        toggleBtn.Text = "MANUAL: ACTIVE (CLICK TO STOP)"
-        toggleBtn.BackgroundColor3 = Color3.fromRGB(46, 204, 113)
-    else
-        toggleBtn.Text = "MANUAL: STOPPED (CLICK TO START)"
-        toggleBtn.BackgroundColor3 = Color3.fromRGB(231, 76, 60)
+    if boombox.toggles.manual then
+        boombox.toggles.manual(isEnabled)
     end
+    boombox.updateHeaderDot()
 end
 
 local function updateSpamVisual()
     screenGui:SetAttribute("SpamActive", isSpamming)
-    if isSpamming then
-        spamBtn.Text = "SPAM + RESET: ON"
-        spamBtn.BackgroundColor3 = Color3.fromRGB(230, 126, 34)
-    else
-        spamBtn.Text = "SPAM + RESET: OFF"
-        spamBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 64)
+    if boombox.toggles.spam then
+        boombox.toggles.spam(isSpamming)
     end
+    boombox.updateHeaderDot()
 end
 
 local playerRowRefs = {}
 local updateAimModeVisual
 
 local function refreshPlayerPickerStyles()
+    local q = boombox.searchQuery
     for _, ref in ipairs(playerRowRefs) do
         local isSel = (targetSinglePlayer == ref.player)
-        ref.row.BackgroundColor3 = if isSel then Color3.fromRGB(36, 68, 52) else Color3.fromRGB(38, 38, 48)
-        ref.stroke.Color = if isSel then Color3.fromRGB(46, 204, 113) else Color3.fromRGB(56, 56, 70)
-        ref.stroke.Thickness = if isSel then 1.3 else 1
-        ref.label.TextColor3 = if isSel then Color3.fromRGB(255, 255, 255) else Color3.fromRGB(215, 215, 228)
+        local p = ref.player
+        local visible = (q == "" or p.DisplayName:lower():find(q, 1, true) ~= nil or p.Name:lower():find(q, 1, true) ~= nil)
+        ref.row.Visible = visible
+        ref.row.BackgroundColor3 = if isSel then Color3.fromRGB(20, 16, 32) else Color3.fromRGB(13, 13, 16)
+        ref.stroke.Color = if isSel then Color3.fromRGB(125, 85, 255) else Color3.fromRGB(26, 26, 32)
+        ref.stroke.Thickness = 1
+        ref.label.TextColor3 = if isSel then Color3.fromRGB(244, 244, 250) else Color3.fromRGB(196, 196, 208)
     end
 end
 
@@ -2922,9 +4330,9 @@ local function renderPlayerPickerList()
         local emptyLbl = Instance.new("TextLabel")
         emptyLbl.Size = UDim2.new(1, 0, 0, 28)
         emptyLbl.BackgroundTransparency = 1
-        emptyLbl.Font = Enum.Font.Gotham
+        emptyLbl.Font = Enum.Font.RobotoMono
         emptyLbl.Text = "No other players in server"
-        emptyLbl.TextColor3 = Color3.fromRGB(130, 130, 145)
+        emptyLbl.TextColor3 = Color3.fromRGB(102, 102, 114)
         emptyLbl.TextSize = 11
         emptyLbl.Parent = playerPickerScroll
         return
@@ -2933,32 +4341,33 @@ local function renderPlayerPickerList()
     for idx, p in ipairs(others) do
         local rowBtn = Instance.new("TextButton")
         rowBtn.LayoutOrder = idx
-        rowBtn.Size = UDim2.new(1, 0, 0, 26)
-        rowBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 48)
+        rowBtn.Size = UDim2.new(1, 0, 0, 25)
+        rowBtn.BackgroundColor3 = Color3.fromRGB(13, 13, 16)
         rowBtn.BorderSizePixel = 0
         rowBtn.AutoButtonColor = true
         rowBtn.Text = ""
         rowBtn.Parent = playerPickerScroll
 
         local rCorner = Instance.new("UICorner")
-        rCorner.CornerRadius = UDim.new(0, 5)
+        rCorner.CornerRadius = UDim.new(0, 3)
         rCorner.Parent = rowBtn
 
         local rStroke = Instance.new("UIStroke")
-        rStroke.Color = Color3.fromRGB(56, 56, 70)
+        rStroke.Color = Color3.fromRGB(26, 26, 32)
         rStroke.Thickness = 1
+        rStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
         rStroke.Parent = rowBtn
 
         local avatar = Instance.new("ImageLabel")
-        avatar.Size = UDim2.new(0, 20, 0, 20)
-        avatar.Position = UDim2.new(0, 4, 0.5, -10)
-        avatar.BackgroundColor3 = Color3.fromRGB(26, 26, 32)
+        avatar.Size = UDim2.new(0, 19, 0, 19)
+        avatar.Position = UDim2.new(0, 4, 0.5, -9)
+        avatar.BackgroundColor3 = Color3.fromRGB(6, 6, 8)
         avatar.BorderSizePixel = 0
         avatar.Image = string.format("rbxthumb://type=AvatarHeadShot&id=%d&w=48&h=48", p.UserId)
         avatar.Parent = rowBtn
 
         local avCorner = Instance.new("UICorner")
-        avCorner.CornerRadius = UDim.new(1, 0)
+        avCorner.CornerRadius = UDim.new(0, 3)
         avCorner.Parent = avatar
 
         local nameText = if p.DisplayName ~= p.Name
@@ -2968,10 +4377,10 @@ local function renderPlayerPickerList()
         nameLbl.Size = UDim2.new(1, -32, 1, 0)
         nameLbl.Position = UDim2.new(0, 28, 0, 0)
         nameLbl.BackgroundTransparency = 1
-        nameLbl.Font = Enum.Font.GothamMedium
+        nameLbl.Font = Enum.Font.RobotoMono
         nameLbl.Text = nameText
-        nameLbl.TextColor3 = Color3.fromRGB(215, 215, 228)
-        nameLbl.TextSize = 11
+        nameLbl.TextColor3 = Color3.fromRGB(196, 196, 208)
+        nameLbl.TextSize = 10
         nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
         nameLbl.TextXAlignment = Enum.TextXAlignment.Left
         nameLbl.Parent = rowBtn
@@ -2993,7 +4402,7 @@ local function renderPlayerPickerList()
             if updateAimModeVisual then
                 updateAimModeVisual()
             end
-            setStatus("Locked onto " .. p.DisplayName, Color3.fromRGB(46, 204, 113))
+            setStatus("Locked onto " .. p.DisplayName, Color3.fromRGB(186, 164, 255))
         end)
     end
 
@@ -3039,65 +4448,57 @@ updateAimModeVisual = function()
 
     local showPicker = (aimMode == "SINGLE_PLAYER")
     playerPickerScroll.Visible = showPicker
-    local shiftY = if showPicker then PICKER_EXTRA_HEIGHT else 0
-    freeCamBtn.Position = UDim2.new(0, 12, 0, 337 + shiftY)
-    tpSprayBtn.Position = UDim2.new(0, 12, 0, 378 + shiftY)
-    overlapBtn.Position = UDim2.new(0, 12, 0, 419 + shiftY)
-    statusLabel.Position = UDim2.new(0, 12, 0, 461 + shiftY)
-    if not isMinimized then
-        mainFrame.Size = UDim2.new(0, 240, 0, getActiveFullHeight())
-    end
+    boombox.updateLayout()
 
-    if aimMode == "NEAR_PLAYERS" then
-        aimModeBtn.Text = "AIM: NEAR PLAYERS"
-        aimModeBtn.BackgroundColor3 = Color3.fromRGB(41, 128, 185)
-    elseif aimMode == "SINGLE_PLAYER" then
-        local shortTarget = if targetSinglePlayer then targetSinglePlayer.DisplayName else "PICK BELOW"
-        if #shortTarget > 12 then
-            shortTarget = shortTarget:sub(1, 11) .. "."
+    if boombox.selectors.aim then
+        if aimMode == "NEAR_PLAYERS" then
+            boombox.selectors.aim.Text = "Near Players"
+        elseif aimMode == "SINGLE_PLAYER" then
+            local shortTarget = if targetSinglePlayer then targetSinglePlayer.DisplayName else "Select Below"
+            if #shortTarget > 14 then
+                shortTarget = shortTarget:sub(1, 13) .. "."
+            end
+            boombox.selectors.aim.Text = "1 Player: " .. shortTarget
+        elseif aimMode == "RANDOM_SPOTS" then
+            boombox.selectors.aim.Text = "Random Spots"
+        else
+            boombox.selectors.aim.Text = "Mouse Cursor"
         end
-        aimModeBtn.Text = "AIM: 1 PLAYER (" .. shortTarget .. ")"
-        aimModeBtn.BackgroundColor3 = Color3.fromRGB(52, 108, 205)
-    elseif aimMode == "RANDOM_SPOTS" then
-        aimModeBtn.Text = "AIM: RANDOM SPOTS"
-        aimModeBtn.BackgroundColor3 = Color3.fromRGB(22, 160, 133)
-    else
-        aimModeBtn.Text = "AIM: MOUSE CURSOR"
-        aimModeBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 64)
     end
 end
 renderPlayerPickerList()
 
+if boombox.searchBox then
+    table.insert(connections, boombox.searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+        local raw = boombox.searchBox.Text or ""
+        boombox.searchQuery = (raw:match("^%s*(.-)%s*$") or ""):lower()
+        boombox.searchBox.TextXAlignment = if boombox.searchQuery == ""
+            then Enum.TextXAlignment.Center
+            else Enum.TextXAlignment.Left
+        refreshPoolRowStyles()
+        refreshPlayerPickerStyles()
+        boombox.refreshRowStyles()
+    end))
+end
+
 local function updateFreeCamVisual()
     screenGui:SetAttribute("FreeCam", isFreeCam)
-    if isFreeCam then
-        freeCamBtn.Text = "FREECAM: ON (RMB + WASD)"
-        freeCamBtn.BackgroundColor3 = Color3.fromRGB(52, 152, 219)
-    else
-        freeCamBtn.Text = "FREECAM: OFF"
-        freeCamBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 64)
+    if boombox.toggles.freeCam then
+        boombox.toggles.freeCam(isFreeCam)
     end
 end
 
 local function updateTpSprayVisual()
     screenGui:SetAttribute("TpSpray", isTpSpray)
-    if isTpSpray then
-        tpSprayBtn.Text = "TP SPRAY (INF RANGE): ON"
-        tpSprayBtn.BackgroundColor3 = Color3.fromRGB(155, 89, 182)
-    else
-        tpSprayBtn.Text = "TP SPRAY (INF RANGE): OFF"
-        tpSprayBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 64)
+    if boombox.toggles.tpSpray then
+        boombox.toggles.tpSpray(isTpSpray)
     end
 end
 
 local function updateOverlapVisual()
     screenGui:SetAttribute("AllowOverlap", allowOverlap)
-    if allowOverlap then
-        overlapBtn.Text = "OVERLAP: ON (ALLOW STACK)"
-        overlapBtn.BackgroundColor3 = Color3.fromRGB(211, 84, 0)
-    else
-        overlapBtn.Text = "OVERLAP: OFF (NO TOUCH)"
-        overlapBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 64)
+    if boombox.toggles.overlap then
+        boombox.toggles.overlap(allowOverlap)
     end
 end
 
@@ -3105,6 +4506,10 @@ updateToggleVisual()
 updateAimModeVisual()
 updateTpSprayVisual()
 updateOverlapVisual()
+boombox.renderPool()
+if #boombox.pool > 0 then
+    boombox.scanPool(true)
+end
 local needsInitialFreeCamAnchor = false
 if initialFreeCam then
     if savedFreeCamCF and Workspace.CurrentCamera then
@@ -3240,6 +4645,90 @@ table.insert(connections, overlapBtn.Activated:Connect(function()
     )
 end))
 
+table.insert(connections, boombox.sprayTabBtn.Activated:Connect(function()
+    boombox.setTab("SPRAY")
+end))
+
+table.insert(connections, boombox.boomboxTabBtn.Activated:Connect(function()
+    boombox.setTab("BOOMBOX")
+end))
+
+table.insert(connections, boombox.playBtn.Activated:Connect(function()
+    if boombox.active then
+        boombox.stop(false)
+    else
+        local raw = boombox.box and boombox.box.Text or ""
+        if raw:match("%S") then
+            boombox.box.Text = ""
+            boombox.addTracksFromInput(raw, true)
+        else
+            local targetId = boombox.audioId or boombox.pool[1]
+            boombox.play(targetId, LocalPlayer.Character, false)
+        end
+    end
+end))
+
+table.insert(connections, boombox.addBtn.Activated:Connect(function()
+    local raw = boombox.box and boombox.box.Text or ""
+    boombox.box.Text = ""
+    boombox.addTracksFromInput(raw, false)
+end))
+
+table.insert(connections, boombox.box.FocusLost:Connect(function(enterPressed)
+    if enterPressed then
+        local raw = boombox.box.Text
+        if raw:match("%S") then
+            boombox.box.Text = ""
+            boombox.addTracksFromInput(raw, true)
+        end
+    end
+end))
+
+table.insert(connections, boombox.modeBtn.Activated:Connect(function()
+    if boombox.poolMode == "SINGLE" then
+        boombox.poolMode = "ORDER"
+        boombox.orderIndex = 1
+        setStatus("Boombox Mode: ORDER (cycles saved tracks on respawn)", Color3.fromRGB(56, 116, 242))
+    elseif boombox.poolMode == "ORDER" then
+        boombox.poolMode = "RANDOM"
+        setStatus("Boombox Mode: RANDOM (random saved track on respawn)", Color3.fromRGB(136, 74, 218))
+    else
+        boombox.poolMode = "SINGLE"
+        setStatus("Boombox Mode: SINGLE (replays selected track)", Color3.fromRGB(46, 204, 113))
+    end
+    boombox.updateVisuals()
+    syncPoolAttribute()
+end))
+
+table.insert(connections, boombox.checkBtn.Activated:Connect(function()
+    boombox.scanPool(false)
+end))
+
+table.insert(connections, boombox.importBtn.Activated:Connect(function()
+    boombox.importMm2RadioSongs()
+end))
+
+table.insert(connections, boombox.clearBtn.Activated:Connect(function()
+    if boombox.active then
+        boombox.stop(true)
+    end
+    table.clear(boombox.pool)
+    boombox.audioId = nil
+    boombox.orderIndex = 1
+    boombox.renderPool()
+    setStatus("Cleared saved Boombox tracks")
+end))
+
+table.insert(connections, boombox.autoBtn.Activated:Connect(function()
+    boombox.autoReplay = not boombox.autoReplay
+    boombox.updateVisuals()
+    syncPoolAttribute()
+    setStatus(
+        boombox.autoReplay and "Auto-Replay ON (replays track after respawn)" or "Auto-Replay OFF",
+        if boombox.autoReplay then Color3.fromRGB(156, 114, 240) else Color3.fromRGB(154, 160, 182)
+    )
+end))
+
 table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if input.KeyCode == TOGGLE_UI_KEY then
         screenGui.Enabled = not screenGui.Enabled
@@ -3259,6 +4748,7 @@ _G.__SprayControlCleanup = function()
     isTeleporting = false
     spamCycleToken += 1
     cooldownLoopToken += 1
+    boombox.playToken += 1
     setFreeCamActive(false)
     setFadeGuisVisible(true)
     applyNoLagUiFreeze(false)
