@@ -102,6 +102,33 @@ local boombox = {
     headerDot = nil,
     sprayTabBtn = nil,
     boomboxTabBtn = nil,
+    visualsTabBtn = nil,
+    visualsPage = nil,
+    pickupsTabBtn = nil,
+    pickupsPage = nil,
+    desyncTabBtn = nil,
+    desyncPage = nil,
+    utilityTabBtn = nil,
+    utilityPage = nil,
+    espEnabled = false,
+    espLabels = true,
+    espDistance = true,
+    espFill = true,
+    espRole = true,
+    espMaxDistance = 300,
+    coinEsp = false,
+    gunEsp = false,
+    autoGrabGun = false,
+    coinFarm = false,
+    coinFarmMethod = "GLIDE", -- "GLIDE" | "UNDER"
+    coinFarmAvoidMode = "MURDERER", -- "MURDERER" | "BOTH" | "OFF"
+    coinFarmFullBag = "WAIT", -- "WAIT" | "RESET"
+    coinFarmSpeed = 21,
+    antiAfk = false,
+    antiFling = false,
+    sessionCoins = 0,
+    allTimeCoins = 0,
+    espFolder = nil,
     sprayPage = nil,
     boomboxPage = nil,
     statusBar = nil,
@@ -118,6 +145,114 @@ local boombox = {
     playBtn = nil,
     autoBtn = nil,
 }
+
+-- Desync.
+-- Same mechanism as a bare snippet: hook outgoing sends, and while the flag is on,
+-- rewrite the movement packet to an empty payload so the server keeps your last known
+-- position. The live flag is getgenv().desync, so a raw snippet can flip it without
+-- touching the UI, and the tab mirrors whatever the flag says.
+boombox.desync = {
+    enabled = false,
+    hooked = false,
+    handle = nil,
+    packetId = 161, -- movement bundle; every send of this id gets blanked while enabled
+}
+
+local function desyncEnv()
+    local ok, env = pcall(function()
+        return getgenv()
+    end)
+    if ok and type(env) == "table" then
+        return env
+    end
+    return _G
+end
+
+function boombox.desync.install()
+    local st = boombox.desync
+    if st.handle then
+        return true
+    end
+    -- Probe rather than assert: some executors expose raknet as a userdata proxy,
+    -- and indexing that outside a pcall would throw.
+    local okLib, addHook = pcall(function()
+        return raknet.add_send_hook
+    end)
+    if not okLib or type(addHook) ~= "function" then
+        return false, "raknet unavailable"
+    end
+
+    local env = desyncEnv()
+    -- A run that died before cleanup can leave a hook behind. Drop it first so a
+    -- packet is never rewritten twice.
+    if env.__BypassHubDesyncHook then
+        pcall(raknet.remove_send_hook, env.__BypassHubDesyncHook)
+        env.__BypassHubDesyncHook = nil
+    end
+
+    local ok, handle = pcall(raknet.add_send_hook, function(packet)
+        -- Global flag is the source of truth, exactly like the standalone snippet.
+        -- Checked first so the hot path costs one table lookup when desync is off.
+        if env.desync ~= true then
+            return
+        end
+        local okId, packetId = pcall(function()
+            return packet.PacketId
+        end)
+        if not okId or packetId ~= boombox.desync.packetId then
+            return
+        end
+        pcall(function()
+            local buf = packet.AsBuffer
+            buffer.writeu32(buf, 1, -1) -- 0xFFFFFFFF: server reads an empty movement payload
+            packet:SetData(buf)
+        end)
+    end)
+
+    if not ok then
+        return false, tostring(handle)
+    end
+    if handle == nil then
+        return false, "add_send_hook returned no handle"
+    end
+
+    st.handle = handle
+    st.hooked = true
+    env.__BypassHubDesyncHook = handle
+    return true
+end
+
+function boombox.desync.release()
+    local st = boombox.desync
+    local env = desyncEnv()
+    env.desync = false
+    st.enabled = false
+
+    local handle = st.handle or env.__BypassHubDesyncHook
+    local okRemove, removeHook = pcall(function()
+        return raknet.remove_send_hook
+    end)
+    if handle and okRemove and type(removeHook) == "function" then
+        pcall(raknet.remove_send_hook, handle)
+    end
+    env.__BypassHubDesyncHook = nil
+    st.handle = nil
+    st.hooked = false
+end
+
+function boombox.desync.set(on)
+    local st = boombox.desync
+    on = on == true
+    if on then
+        local ok, err = boombox.desync.install()
+        if not ok then
+            return false, err or "hook failed"
+        end
+    end
+    desyncEnv().desync = on
+    boombox.desync.enabled = on
+    return true
+end
 
 local function sanitizeIdList(rawList)
     if type(rawList) ~= "table" then
@@ -142,7 +277,11 @@ do
     local prevGui = getGuiContainer():FindFirstChild("SprayPaintManualGui")
     if prevGui then
         local savedTab = prevGui:GetAttribute("ActiveTab")
-        if savedTab == "SPRAY" or savedTab == "BOOMBOX" then
+        -- Map legacy BASIC tab to VISUALS so old sessions land somewhere valid.
+        if savedTab == "BASIC" then
+            savedTab = "VISUALS"
+        end
+        if savedTab == "SPRAY" or savedTab == "BOOMBOX" or savedTab == "VISUALS" or savedTab == "PICKUPS" or savedTab == "DESYNC" or savedTab == "UTILITY" then
             boombox.activeTab = savedTab
         end
         local savedMode = prevGui:GetAttribute("PoolMode")
@@ -303,6 +442,10 @@ if typeof(isfile) == "function" and typeof(readfile) == "function" then
                         end
                     end
                 end
+                local savedCoins = tonumber(data.allTimeCoins)
+                if savedCoins and savedCoins >= 0 then
+                    boombox.allTimeCoins = math.floor(savedCoins)
+                end
             elseif not restoredFromSessionGui then
                 initialLoadWarning = "Save file corrupted; loaded defaults"
             end
@@ -348,7 +491,8 @@ local NORMAL_RANGE = 50
 local INSTANT_NO_TP_RANGE = 48.5  -- Live-verified MM2 server max distance is 49.4 studs
 local RAY_SEGMENT_LENGTH = 15000  -- Roblox engine max per single raycast
 local TP_MAX_SEGMENTS = 100       -- 1,500,000 studs effective range
-local APPROVE_TIMEOUT = 2.5
+-- Consecutive definitive refusals before an ID is pruned from the pool
+local DEAD_ID_STRIKES = 2
 
 local TRIGGER_KEY = Enum.KeyCode.E
 local TOGGLE_UI_KEY = Enum.KeyCode.RightShift
@@ -356,6 +500,22 @@ local TOGGLE_UI_KEY = Enum.KeyCode.RightShift
 local connections = {}
 local approvedPerRemote = setmetatable({}, { __mode = "k" })
 local approvalWaiters = setmetatable({}, { __mode = "k" })
+local deadIdStrikes = {}
+
+-- Count a definitive server refusal for an ID and return the new strike total.
+-- The default decal is exempt: it is hardcoded server-side and can never be repudiated.
+local function registerDeclinedId(decalId)
+    if not decalId or decalId == DEFAULT_DECAL_ID then
+        return 0
+    end
+    local strikes = (deadIdStrikes[decalId] or 0) + 1
+    deadIdStrikes[decalId] = strikes
+    return strikes
+end
+
+local function isIdDead(decalId)
+    return decalId ~= nil and (deadIdStrikes[decalId] or 0) >= DEAD_ID_STRIKES
+end
 local remoteReadyEvent = Instance.new("BindableEvent")
 local ignoredBarriers = {}
 local lastSprayTool = nil
@@ -409,11 +569,54 @@ local function rebuildExcludeList()
     rayParams.FilterDescendantsInstances = excludeInstances
 end
 
+-- Whether a world position is actually visible from the camera. Used to reject spray
+-- points that are tucked behind/under scenery, which the cursor ray can still reach but
+-- you cannot see - the decal would exist yet appear missing.
+local visibilityParams = RaycastParams.new()
+visibilityParams.FilterType = Enum.RaycastFilterType.Exclude
+visibilityParams.RespectCanCollide = true
+
+local function positionVisibleFromCamera(position)
+    local camera = Workspace.CurrentCamera
+    if not camera then
+        return true
+    end
+    local toPoint = position - camera.CFrame.Position
+    local dist = toPoint.Magnitude
+    if dist < 0.3 then
+        return true
+    end
+    visibilityParams.FilterDescendantsInstances = excludeInstances
+    local hit = Workspace:Raycast(camera.CFrame.Position, toPoint.Unit * (dist - 0.08), visibilityParams)
+    return hit == nil
+end
+
+local function sprayVisibleFromCamera(part)
+    return part ~= nil and part.Parent ~= nil and positionVisibleFromCamera(part.Position)
+end
+
+local playerCharConns = {}
+local function unwatchPlayerCharacters(player)
+    local list = playerCharConns[player]
+    if list then
+        for _, c in ipairs(list) do
+            if c.Connected then
+                c:Disconnect()
+            end
+        end
+        playerCharConns[player] = nil
+    end
+end
+
 local function watchPlayerCharacters(player)
-    table.insert(connections, player.CharacterAdded:Connect(rebuildExcludeList))
-    table.insert(connections, player.CharacterRemoving:Connect(function()
-        task.defer(rebuildExcludeList)
-    end))
+    unwatchPlayerCharacters(player)
+    local list = {
+        player.CharacterAdded:Connect(rebuildExcludeList),
+        player.CharacterRemoving:Connect(function()
+            task.defer(rebuildExcludeList)
+        end),
+    }
+    playerCharConns[player] = list
 end
 
 for _, player in ipairs(Players:GetPlayers()) do
@@ -423,7 +626,8 @@ table.insert(connections, Players.PlayerAdded:Connect(function(player)
     watchPlayerCharacters(player)
     rebuildExcludeList()
 end))
-table.insert(connections, Players.PlayerRemoving:Connect(function()
+table.insert(connections, Players.PlayerRemoving:Connect(function(player)
+    unwatchPlayerCharacters(player)
     task.defer(rebuildExcludeList)
 end))
 rebuildExcludeList()
@@ -591,13 +795,20 @@ end
 
 do
     local pg = LocalPlayer:WaitForChild("PlayerGui")
+    local fadeConns = setmetatable({}, { __mode = "k" })
     local function hookFadeGui(gui)
         if gui:IsA("ScreenGui") and table.find(FADE_GUI_NAMES, gui.Name) then
-            table.insert(connections, gui:GetPropertyChangedSignal("Enabled"):Connect(function()
+            local prev = fadeConns[gui]
+            if prev and prev.Connected then
+                prev:Disconnect()
+            end
+            local conn = gui:GetPropertyChangedSignal("Enabled"):Connect(function()
                 if isSpamming and gui.Enabled then
                     gui.Enabled = false
                 end
-            end))
+            end)
+            fadeConns[gui] = conn
+            table.insert(connections, conn)
         end
     end
 
@@ -605,6 +816,15 @@ do
         hookFadeGui(gui)
     end
     table.insert(connections, pg.ChildAdded:Connect(hookFadeGui))
+    table.insert(connections, pg.ChildRemoved:Connect(function(gui)
+        local conn = fadeConns[gui]
+        if conn then
+            if conn.Connected then
+                conn:Disconnect()
+            end
+            fadeConns[gui] = nil
+        end
+    end))
 end
 
 -- Hook FadeModule in an isolated thread so require() never drops the main thread's identity
@@ -867,6 +1087,9 @@ local function triggerInstantApprove(useSpray, getApproved, decalId)
     if not useSpray or not getApproved or not decalId or decalId == DEFAULT_DECAL_ID then
         return
     end
+    if isIdDead(decalId) then
+        return
+    end
     local cache = approvedPerRemote[useSpray]
     if cache and cache[decalId] then
         notifyRemoteApproved(useSpray, decalId)
@@ -942,56 +1165,6 @@ table.insert(connections, LocalPlayer.ChildAdded:Connect(function(child)
     end
 end))
 
--- Approval check with automatic retry across MM2's 4s AssetCooldown (never deletes saved IDs)
-local function checkIdApproval(useSpray, getApproved, decalId)
-    if decalId == DEFAULT_DECAL_ID or not getApproved then
-        return "approved"
-    end
-    local cache = approvedPerRemote[useSpray]
-    if cache and cache[decalId] then
-        return "approved"
-    end
-
-    local overallDeadline = os.clock() + APPROVE_TIMEOUT
-    while getApproved.Parent and os.clock() < overallDeadline do
-        local done = false
-        local invokeOk = false
-        local invokeRes = nil
-        task.spawn(function()
-            invokeOk, invokeRes = pcall(function()
-                return getApproved:InvokeServer(decalId)
-            end)
-            done = true
-        end)
-
-        local callDeadline = math.min(overallDeadline, os.clock() + 1.5)
-        while not done and getApproved.Parent and os.clock() < callDeadline do
-            RunService.Heartbeat:Wait()
-        end
-
-        if not done or not invokeOk then
-            return "interrupted"
-        end
-        if invokeRes == true then
-            if not cache then
-                cache = {}
-                approvedPerRemote[useSpray] = cache
-            end
-            cache[decalId] = true
-            return "approved"
-        end
-
-        -- Retry rapidly (0.12s) if server returned false transiently
-        if os.clock() + 0.12 < overallDeadline then
-            task.wait(0.12)
-        else
-            break
-        end
-    end
-
-    return "rejected"
-end
-
 -- Raycast helper that automatically pierces & caches invisible CanCollide=true lobby/map barrier walls (Transparency >= 0.98)
 local function castPiercingInvisible(origin, direction)
     for _ = 1, 32 do
@@ -1000,7 +1173,11 @@ local function castPiercingInvisible(origin, direction)
             return nil
         end
         local inst = hit.Instance
-        if inst and inst.Transparency >= 0.98 then
+        -- Only pierce invisible parts that cannot be stood on. A fully transparent but
+        -- collidable part (e.g. Models.Model.GlitchProof) is real sprayable geometry and
+        -- the normal can sprays it, so hiding it here caused sprayable surfaces to be
+        -- skipped entirely.
+        if inst and inst.Transparency >= 0.98 and not inst.CanCollide then
             ignoredBarriers[inst] = true
             table.insert(excludeInstances, inst)
             rayParams.FilterDescendantsInstances = excludeInstances
@@ -1033,7 +1210,7 @@ local function buildSurfaceCFrame(hitPos, normal, refPos, fallbackLook, randomiz
     return CFrame.lookAt(hitPos, hitPos + normal, upVector)
 end
 
--- Exact MM2 SprayService.isValidSprayGeometry 9-point (±2.0) server verification + visible-surface flatness check
+-- Exact MM2 SprayService.isValidSprayGeometry 9-point (Ã‚Â±2.0) server verification + visible-surface flatness check
 local SERVER_GEOM_OFFSETS = {
     Vector3.new(0, 0, 0),
     Vector3.new(-2, -2, 0),
@@ -1063,12 +1240,18 @@ local function isServerValidSprayGeometry(surfaceCF)
     return true
 end
 
+-- Surface quality guard, restored with server-matching tolerances. The original demanded
+-- dot >= 0.94 and height offset <= 0.25, which rejected wedges (measured dot 0.85) and
+-- proud Union corners (measured 0.37) that the normal can sprays fine. These thresholds
+-- keep the guard useful without vetoing sprayable surfaces.
 local SPRAY_CORNER_OFFSETS = {
     Vector2.new(1.75, 1.75),
     Vector2.new(-1.75, 1.75),
     Vector2.new(1.75, -1.75),
     Vector2.new(-1.75, -1.75),
 }
+local CORNER_MIN_DOT = 0.80
+local CORNER_MAX_HEIGHT_OFF = 0.45
 
 local function isFlatValidSpraySurface(surfaceCF)
     if not isServerValidSprayGeometry(surfaceCF) then
@@ -1079,23 +1262,21 @@ local function isFlatValidSpraySurface(surfaceCF)
     local right = surfaceCF.RightVector
     local up = surfaceCF.UpVector
 
+    local hits = 0
     for _, ofs in ipairs(SPRAY_CORNER_OFFSETS) do
         local cornerOrigin = pos + right * ofs.X + up * ofs.Y + normal * 0.45
         local hit = castPiercingInvisible(cornerOrigin, -normal * 0.95)
-        if not hit then
-            return false
-        end
-        if hit.Normal:Dot(normal) < 0.94 then
-            return false
-        end
-        if math.abs((hit.Position - pos):Dot(normal)) > 0.25 then
-            return false
+        if hit
+            and hit.Normal:Dot(normal) >= CORNER_MIN_DOT
+            and math.abs((hit.Position - pos):Dot(normal)) <= CORNER_MAX_HEIGHT_OFF then
+            hits = hits + 1
         end
     end
-    return true
+    -- One odd corner is tolerated (edges, bevels); two means the surface is not usable.
+    return hits >= 3
 end
 
--- Auto-nudge cursor hits near ledges/wall edges inward onto MM2-valid ±2.0 geometry so edge clicks never fail silently
+-- Auto-nudge cursor hits near ledges/wall edges inward onto MM2-valid Ã‚Â±2.0 geometry so edge clicks never fail silently
 local EDGE_NUDGE_STEPS = { 0.6, 1.2, 1.85 }
 local EDGE_NUDGE_DIRS = {
     Vector2.new(0, -1),
@@ -1229,29 +1410,47 @@ local function raycastFromMouse()
     local unitDir = ray.Direction.Unit
     local result = nil
 
-    if isTpSpray then
-        local origin = ray.Origin
+    local gameRayParams = RaycastParams.new()
+    gameRayParams.FilterType = Enum.RaycastFilterType.Exclude
+    gameRayParams.RespectCanCollide = true
+    gameRayParams.FilterDescendantsInstances = excludeInstances
+
+    -- Try a 50-stud collidable ray first (skips invisible non-collidable triggers and player bodies).
+    result = Workspace:Raycast(ray.Origin, unitDir * NORMAL_RANGE, gameRayParams)
+    if not result then
+        result = castPiercingInvisible(ray.Origin, unitDir * NORMAL_RANGE)
+    end
+    if not result and isTpSpray then
+        -- Long-range fallback: segmented piercing ray for distant surfaces.
+        local origin = ray.Origin + unitDir * NORMAL_RANGE
         for _ = 1, TP_MAX_SEGMENTS do
             result = castPiercingInvisible(origin, unitDir * RAY_SEGMENT_LENGTH)
-            if result then
-                break
-            end
+            if result then break end
             origin = origin + unitDir * RAY_SEGMENT_LENGTH
         end
-        if not result then
-            return nil, "No surface under mouse"
-        end
-    else
-        result = castPiercingInvisible(ray.Origin, unitDir * NORMAL_RANGE)
-        if not result then
-            return nil, "No surface within " .. tostring(NORMAL_RANGE) .. " studs"
-        end
+    end
+    if not result then
+        return nil, "No surface within " .. tostring(NORMAL_RANGE) .. " studs"
+    end
+
+    if not isTpSpray and (result.Position - hrp.Position).Magnitude > INSTANT_NO_TP_RANGE then
+        return nil, "Target is >48.5 studs from character (enable TP Spray)"
     end
 
     local orientPos = if isFreeCam then camera.CFrame.Position else hrp.Position
     local orientLook = if isFreeCam then camera.CFrame.LookVector else hrp.CFrame.LookVector
     local baseCF = buildSurfaceCFrame(result.Position, result.Normal, orientPos, orientLook, false)
-    baseCF = nudgeOntoValidEdge(baseCF, orientPos)
+
+    -- Reject points the camera cannot actually see (tucked behind or under scenery). The
+    -- cursor ray reaches them, but the decal lands out of sight, which looks exactly like
+    -- "the decal never appeared".
+    if not positionVisibleFromCamera(baseCF.Position) then
+        return nil, "That spot is hidden from your view - aim at a visible spot"
+    end
+
+    -- Edge-nudge onto valid geometry, then snap to the nearest free slot so decals pack
+    -- tightly instead of overlapping.
+    baseCF = nudgeOntoValidEdge(baseCF, hrp.Position)
     return findNonOverlappingSlotNear(baseCF, orientPos, orientLook, hrp.Position)
 end
 
@@ -1430,7 +1629,7 @@ local function findRandomSurfaceCFrame()
             local hit = castPiercingInvisible(probeStart, dir * 400)
             if hit and hit.Normal.Y >= -0.25 and hit.Position.Y > minSafeY then
                 local candCF = buildSurfaceCFrame(hit.Position, hit.Normal, zoneCenter, fallbackLook, true)
-                if not overlapsExistingSpray(candCF) then
+                if isFlatValidSpraySurface(candCF) and not overlapsExistingSpray(candCF) then
                     return candCF, nil
                 end
             end
@@ -1724,22 +1923,49 @@ local function pickNextDecalId()
     end
 
     if poolMode == "SINGLE" then
-        if selectedDecalId and table.find(decalPool, selectedDecalId) then
+        if selectedDecalId and not isIdDead(selectedDecalId)
+            and table.find(decalPool, selectedDecalId) then
             return selectedDecalId
         end
         selectedDecalId = decalPool[1]
+        if selectedDecalId and isIdDead(selectedDecalId) then
+            return DEFAULT_DECAL_ID
+        end
         return selectedDecalId
-    elseif poolMode == "ORDER" then
+    end
+
+    -- Live subset, so an ID the server has definitively refused is never re-picked.
+    -- Falling back to the full pool if everything is dead avoids stalling the loop.
+    local alive = {}
+    for _, id in ipairs(decalPool) do
+        if not isIdDead(id) then
+            table.insert(alive, id)
+        end
+    end
+
+    if poolMode == "ORDER" then
+        if #alive > 0 then
+            for offset = 0, count - 1 do
+                local idx = ((orderIndex - 1 + offset) % count) + 1
+                if not isIdDead(decalPool[idx]) then
+                    orderIndex = idx
+                    return decalPool[idx]
+                end
+            end
+        end
         if orderIndex < 1 or orderIndex > count then
             orderIndex = 1
         end
         return decalPool[orderIndex]
-    else
-        if count == 1 then
-            return decalPool[1]
-        end
+    end
+
+    if #alive == 0 then
         return decalPool[rng:NextInteger(1, count)]
     end
+    if #alive == 1 then
+        return alive[1]
+    end
+    return alive[rng:NextInteger(1, #alive)]
 end
 
 local function advanceOrderAfterSpray()
@@ -2207,7 +2433,7 @@ local statusLabel = Instance.new("TextLabel");
             pc.CornerRadius = UDim.new(1, 0)
             pc.Parent = pupil
             table.insert(iconParts, { inst = pupil, prop = "BackgroundColor3" })
-        else
+        elseif iconKind == "BOOMBOX" then
             -- Obsidian Audio Equalizer Icon in #7D55FF
             local heights = { 6, 12, 8, 10 }
             for idx, h in ipairs(heights) do
@@ -2220,6 +2446,113 @@ local statusLabel = Instance.new("TextLabel");
                 addCorner(bar, 1)
                 table.insert(iconParts, { inst = bar, prop = "BackgroundColor3" })
             end
+        elseif iconKind == "PICKUPS" then
+            -- Coin / Pickup Ring Icon in #7D55FF
+            local ring = Instance.new("Frame")
+            ring.Size = UDim2.new(0, 12, 0, 12)
+            ring.Position = UDim2.new(0.5, -6, 0.5, -6)
+            ring.BackgroundTransparency = 1
+            ring.Parent = iconBox
+            local rc = Instance.new("UICorner")
+            rc.CornerRadius = UDim.new(1, 0)
+            rc.Parent = ring
+            local rs = Instance.new("UIStroke")
+            rs.Color = ACCENT_VIOLET
+            rs.Thickness = 1.4
+            rs.Parent = ring
+            table.insert(iconParts, { inst = rs, prop = "Color" })
+
+            local core = Instance.new("Frame")
+            core.Size = UDim2.new(0, 4, 0, 4)
+            core.Position = UDim2.new(0.5, -2, 0.5, -2)
+            core.BackgroundColor3 = ACCENT_VIOLET
+            core.BorderSizePixel = 0
+            core.Parent = ring
+            local cc = Instance.new("UICorner")
+            cc.CornerRadius = UDim.new(1, 0)
+            cc.Parent = core
+            table.insert(iconParts, { inst = core, prop = "BackgroundColor3" })
+        elseif iconKind == "DESYNC" then
+            -- Offset Ghost Squares Icon in #7D55FF
+            local backSq = Instance.new("Frame")
+            backSq.Size = UDim2.new(0, 8, 0, 8)
+            backSq.Position = UDim2.new(0, 2, 0, 2)
+            backSq.BackgroundTransparency = 1
+            backSq.Parent = iconBox
+            addCorner(backSq, 2)
+            local bs1 = Instance.new("UIStroke")
+            bs1.Color = ACCENT_VIOLET_DIM
+            bs1.Thickness = 1.3
+            bs1.Parent = backSq
+            table.insert(iconParts, { inst = bs1, prop = "Color" })
+
+            local frontSq = Instance.new("Frame")
+            frontSq.Size = UDim2.new(0, 8, 0, 8)
+            frontSq.Position = UDim2.new(0, 6, 0, 6)
+            frontSq.BackgroundColor3 = Color3.fromRGB(10, 10, 13)
+            frontSq.BorderSizePixel = 0
+            frontSq.Parent = iconBox
+            addCorner(frontSq, 2)
+            local bs2 = Instance.new("UIStroke")
+            bs2.Color = ACCENT_VIOLET
+            bs2.Thickness = 1.3
+            bs2.Parent = frontSq
+            table.insert(iconParts, { inst = bs2, prop = "Color" })
+        elseif iconKind == "UTILITY" then
+            -- Shield / Cross Protection Icon in #7D55FF
+            local frame = Instance.new("Frame")
+            frame.Size = UDim2.new(0, 12, 0, 12)
+            frame.Position = UDim2.new(0.5, -6, 0.5, -6)
+            frame.BackgroundTransparency = 1
+            frame.Parent = iconBox
+            addCorner(frame, 3)
+            local fs = Instance.new("UIStroke")
+            fs.Color = ACCENT_VIOLET
+            fs.Thickness = 1.3
+            fs.Parent = frame
+            table.insert(iconParts, { inst = fs, prop = "Color" })
+
+            local hBar = Instance.new("Frame")
+            hBar.Size = UDim2.new(0, 6, 0, 2)
+            hBar.Position = UDim2.new(0.5, -3, 0.5, -1)
+            hBar.BackgroundColor3 = ACCENT_VIOLET
+            hBar.BorderSizePixel = 0
+            hBar.Parent = frame
+            table.insert(iconParts, { inst = hBar, prop = "BackgroundColor3" })
+
+            local vBar = Instance.new("Frame")
+            vBar.Size = UDim2.new(0, 2, 0, 6)
+            vBar.Position = UDim2.new(0.5, -1, 0.5, -3)
+            vBar.BackgroundColor3 = ACCENT_VIOLET
+            vBar.BorderSizePixel = 0
+            vBar.Parent = frame
+            table.insert(iconParts, { inst = vBar, prop = "BackgroundColor3" })
+        else
+            -- Obsidian Eye Icon in #7D55FF (Visuals / ESP)
+            local box = Instance.new("Frame")
+            box.Size = UDim2.new(0, 14, 0, 10)
+            box.Position = UDim2.new(0.5, -7, 0.5, -5)
+            box.BackgroundTransparency = 1
+            box.Parent = iconBox
+            local bc = Instance.new("UICorner")
+            bc.CornerRadius = UDim.new(1, 0)
+            bc.Parent = box
+            local bs = Instance.new("UIStroke")
+            bs.Color = ACCENT_VIOLET
+            bs.Thickness = 1.3
+            bs.Parent = box
+            table.insert(iconParts, { inst = bs, prop = "Color" })
+
+            local inner = Instance.new("Frame")
+            inner.Size = UDim2.new(0, 4, 0, 4)
+            inner.Position = UDim2.new(0.5, -2, 0.5, -2)
+            inner.BackgroundColor3 = ACCENT_VIOLET
+            inner.BorderSizePixel = 0
+            inner.Parent = box
+            local icorner = Instance.new("UICorner")
+            icorner.CornerRadius = UDim.new(1, 0)
+            icorner.Parent = inner
+            table.insert(iconParts, { inst = inner, prop = "BackgroundColor3" })
         end
 
         local lbl = Instance.new("TextLabel")
@@ -2245,6 +2578,24 @@ local statusLabel = Instance.new("TextLabel");
     boombox.boomboxTabBtn = bTab
     boombox.tabIcons.boombox = { label = bTabLbl, parts = bTabIcons }
 
+    local vTab, vTabLbl, vTabIcons = createSidebarTab("VisualsTabBtn", "Visuals", 82, "VISUALS")
+    boombox.visualsTabBtn = vTab
+    boombox.tabIcons.visuals = { label = vTabLbl, parts = vTabIcons }
+
+    local pTab, pTabLbl, pTabIcons = createSidebarTab("PickupsTabBtn", "Pickups", 120, "PICKUPS")
+    boombox.pickupsTabBtn = pTab
+    boombox.tabIcons.pickups = { label = pTabLbl, parts = pTabIcons }
+
+    local dTab, dTabLbl, dTabIcons = createSidebarTab("DesyncTabBtn", "Desync", 158, "DESYNC")
+    boombox.desyncTabBtn = dTab
+    boombox.tabIcons.desync = { label = dTabLbl, parts = dTabIcons }
+
+    do
+        local uTab, uTabLbl, uTabIcons = createSidebarTab("UtilityTabBtn", "Utility", 196, "UTILITY")
+        boombox.utilityTabBtn = uTab
+        boombox.tabIcons.utility = { label = uTabLbl, parts = uTabIcons }
+    end
+
     -- Sidebar Keybind Footer Hint
     local keyHint = Instance.new("TextLabel")
     keyHint.Size = UDim2.new(1, -24, 0, 20)
@@ -2265,15 +2616,22 @@ local statusLabel = Instance.new("TextLabel");
         minimizeBtn.Text = if isMinimized then "+" else "-"
     end))
 
-    local dragging, dragStart, startPos, dragInput
+    local dragging, dragStart, startPos, dragInput, dragEndConn
     table.insert(connections, topBar.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             dragStart = input.Position
             startPos = mainFrame.Position
-            input.Changed:Connect(function()
+            if dragEndConn and dragEndConn.Connected then
+                dragEndConn:Disconnect()
+            end
+            dragEndConn = input.Changed:Connect(function()
                 if input.UserInputState == Enum.UserInputState.End then
                     dragging = false
+                    if dragEndConn and dragEndConn.Connected then
+                        dragEndConn:Disconnect()
+                    end
+                    dragEndConn = nil
                 end
             end)
         end
@@ -2351,6 +2709,2605 @@ local statusLabel = Instance.new("TextLabel");
 
     local bPage, bLeft, bRight = createTabPage("BoomboxPage", false)
     boombox.boomboxPage = bPage
+
+    local vPage, vLeft, vRight = createTabPage("VisualsPage", false)
+    boombox.visualsPage = vPage
+
+    local pPage, pLeft, pRight = createTabPage("PickupsPage", false)
+    boombox.pickupsPage = pPage
+
+    local dPage, dLeft, dRight = createTabPage("DesyncPage", false)
+    boombox.desyncPage = dPage
+
+    do
+        local uPage, uLeft, uRight = createTabPage("UtilityPage", false)
+        boombox.utilityPage = uPage
+        boombox.utilityLeft = uLeft
+        boombox.utilityRight = uRight
+    end
+
+    -- ==========================================
+    -- TAB 3: BASIC (player ESP + desync)
+    -- ==========================================
+    -- Kill any folder left behind by a previous execution (cleanup only removes
+    -- screenGui, not this folder, so reloads used to stack orphan highlights).
+    for _, old in ipairs(container:GetChildren()) do
+        if old.Name == "VisualsESP" then
+            old:Destroy()
+        end
+    end
+    -- The desync ghost lives in Workspace so it renders, so it needs the same treatment.
+    local staleGhost = Workspace:FindFirstChild("BypassHubDesyncGhost")
+    if staleGhost then
+        staleGhost:Destroy()
+    end
+
+    local espFolder = Instance.new("Folder")
+    espFolder.Name = "VisualsESP"
+    espFolder.Parent = container
+    boombox.espFolder = espFolder
+
+    local espTracked = {}
+
+    -- Role colours. UNKNOWN deliberately matches the old violet so switching Role ESP
+    -- off leaves the previous look untouched.
+    local ROLE_STYLES = {
+        MURDERER = { fill = Color3.fromRGB(255, 64, 64), outline = Color3.fromRGB(255, 140, 140), tag = "Murderer" },
+        SHERIFF = { fill = Color3.fromRGB(64, 140, 255), outline = Color3.fromRGB(150, 190, 255), tag = "Sheriff" },
+        HERO = { fill = Color3.fromRGB(56, 200, 255), outline = Color3.fromRGB(165, 236, 255), tag = "Hero" },
+        INNOCENT = { fill = Color3.fromRGB(64, 210, 120), outline = Color3.fromRGB(140, 240, 170), tag = "Innocent" },
+        DEAD = { fill = Color3.fromRGB(120, 120, 132), outline = Color3.fromRGB(160, 160, 172), tag = "Dead" },
+        UNKNOWN = { fill = Color3.fromRGB(125, 85, 255), outline = Color3.fromRGB(170, 150, 255), tag = "" },
+    }
+
+    -- Authoritative MM2 round roles via ReplicatedStorage.Modules.CurrentRoundClient
+    -- (verified live: exposes PlayerData table + PlayerDataChanged BindableEvent).
+    -- Loaded in an isolated thread so require() never drops the main thread's identity.
+    local roundClientMod = nil
+    local roundRolesAlive = true
+    local espRefresh
+    boombox.getRoundPlayerData = function()
+        if roundClientMod and type(roundClientMod.PlayerData) == "table" then
+            return roundClientMod.PlayerData
+        end
+        return nil
+    end
+
+    task.spawn(function()
+        local mods = ReplicatedStorage:FindFirstChild("Modules")
+        local ms = mods and mods:FindFirstChild("CurrentRoundClient")
+        if not ms then
+            return
+        end
+        local ok, m = pcall(require, ms)
+        if not roundRolesAlive or not ok or type(m) ~= "table" then
+            return
+        end
+        roundClientMod = m
+        local ev = ms:FindFirstChild("PlayerDataChanged")
+        if ev and ev:IsA("BindableEvent") then
+            table.insert(connections, ev.Event:Connect(function()
+                if roundRolesAlive and boombox.espEnabled and espRefresh then
+                    pcall(espRefresh)
+                end
+            end))
+        end
+        if boombox.espEnabled and espRefresh then
+            pcall(espRefresh)
+        end
+    end)
+
+    local ROLE_NAME_MAP = {
+        Murderer = "MURDERER",
+        Sheriff = "SHERIFF",
+        Hero = "HERO",
+        Innocent = "INNOCENT",
+    }
+
+    -- Primary: CurrentRoundClient.PlayerData[player.Name] (server-replicated Role + Dead).
+    -- Fallback: Backpack/Character Knife & Gun tools + Alive attribute (used between rounds
+    -- or if CurrentRoundClient hasn't populated yet).
+    local function detectRole(player)
+        if roundClientMod and type(roundClientMod.PlayerData) == "table" then
+            local pData = roundClientMod.PlayerData[player.Name]
+            if type(pData) == "table" then
+                if pData.Dead == true or pData.Killed == true then
+                    return "DEAD"
+                end
+                local mapped = ROLE_NAME_MAP[pData.Role]
+                if mapped then
+                    return mapped
+                end
+            end
+        end
+
+        local char = player.Character
+        if not char then
+            return "UNKNOWN"
+        end
+
+        local hasKnife, hasGun = false, false
+        local containers = {}
+        local bp = player:FindFirstChildOfClass("Backpack")
+        if bp then
+            table.insert(containers, bp)
+        end
+        table.insert(containers, char)
+        for _, container in ipairs(containers) do
+            for _, child in ipairs(container:GetChildren()) do
+                if child:IsA("Tool") then
+                    local name = child.Name:lower()
+                    if name:find("knife") then
+                        hasKnife = true
+                    elseif name:find("gun") or name:find("revolver") then
+                        hasGun = true
+                    end
+                end
+            end
+        end
+
+        if hasKnife then
+            return "MURDERER"
+        end
+        if hasGun then
+            return "SHERIFF"
+        end
+
+        local alive = player:GetAttribute("Alive")
+        if alive == false then
+            return "DEAD"
+        end
+        if alive == true then
+            return "INNOCENT"
+        end
+        return "UNKNOWN"
+    end
+    boombox.detectRole = detectRole
+
+    local function roleOf(player)
+        if not boombox.espRole then
+            return "UNKNOWN"
+        end
+        return detectRole(player)
+    end
+
+    local function espClear(player)
+        local entry = espTracked[player]
+        if not entry then return end
+        for _, inst in pairs(entry) do
+            if typeof(inst) == "Instance" and inst.Parent then
+                inst:Destroy()
+            end
+        end
+        espTracked[player] = nil
+    end
+
+    local function espBuild(player)
+        if not boombox.espEnabled or player == LocalPlayer then
+            return
+        end
+        local char = player.Character
+        if not char or not char:FindFirstChild("HumanoidRootPart") then
+            return
+        end
+        -- Only ever adorn a real player's character, never a prop or a leftover model
+        if Players:GetPlayerFromCharacter(char) ~= player then
+            return
+        end
+        espClear(player)
+
+        local role = roleOf(player)
+        local style = ROLE_STYLES[role] or ROLE_STYLES.UNKNOWN
+
+        local highlight = Instance.new("Highlight")
+        highlight.Adornee = char
+        highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        highlight.FillColor = style.fill
+        highlight.FillTransparency = if boombox.espFill then 0.72 else 1
+        highlight.OutlineColor = style.outline
+        highlight.OutlineTransparency = 0.15
+        highlight.Parent = espFolder
+
+        local billboard, label
+        local head = char:FindFirstChild("Head")
+        if head and boombox.espLabels then
+            billboard = Instance.new("BillboardGui")
+            billboard.Adornee = head
+            billboard.Size = UDim2.fromOffset(if boombox.espRole then 220 else 170, 26)
+            billboard.StudsOffset = Vector3.new(0, 2.0, 0)
+            billboard.AlwaysOnTop = true
+            billboard.Parent = espFolder
+
+            label = Instance.new("TextLabel")
+            label.BackgroundTransparency = 1
+            label.Size = UDim2.fromScale(1, 1)
+            label.Font = Enum.Font.GothamMedium
+            label.TextSize = 14
+            label.TextColor3 = if boombox.espRole then style.outline else Color3.fromRGB(238, 236, 248)
+            label.TextStrokeTransparency = 0.45
+            label.Text = player.Name
+            label.Parent = billboard
+        end
+
+        espTracked[player] = { highlight = highlight, billboard = billboard, label = label, role = role }
+    end
+
+    espRefresh = function()
+        for player in pairs(espTracked) do
+            if not player.Parent or not player.Character then
+                espClear(player)
+            end
+        end
+        if not boombox.espEnabled then
+            return
+        end
+
+        local myChar = LocalPlayer.Character
+        local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+        local cam = Workspace.CurrentCamera
+        local refPos = if isFreeCam and cam then cam.CFrame.Position elseif myRoot then myRoot.Position else nil
+
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player == LocalPlayer then continue end
+            local theirRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+
+            -- Skip players in other parts of the map. Without this, anyone standing
+            -- 9000 studs away in the lobby still renders as a silhouette through
+            -- the MilBase walls, which reads as "random stuff highlighted".
+            if boombox.espMaxDistance > 0 and refPos and theirRoot
+                and (theirRoot.Position - refPos).Magnitude > boombox.espMaxDistance then
+                espClear(player)
+                continue
+            end
+
+            -- Role changes mid-round (innocent picks up the knife, sheriff dies), so a
+            -- stale entry has to be rebuilt, not just recoloured. Also rebuild if Head
+            -- replicated after espBuild first ran.
+            local role = roleOf(player)
+            local entry = espTracked[player]
+            local missingLabel = boombox.espLabels and entry and not entry.label
+                and player.Character and player.Character:FindFirstChild("Head") ~= nil
+            if not entry
+                or (entry.highlight and entry.highlight.Adornee ~= player.Character)
+                or entry.role ~= role
+                or missingLabel then
+                espBuild(player)
+                entry = espTracked[player]
+            end
+            if entry and entry.label then
+                local style = ROLE_STYLES[role] or ROLE_STYLES.UNKNOWN
+                local text = player.Name
+                if boombox.espRole and role ~= "UNKNOWN" and style.tag ~= "" then
+                    text = text .. "  |  " .. style.tag
+                end
+                if boombox.espDistance and refPos and theirRoot then
+                    text = string.format(
+                        "%s  |  %d",
+                        text,
+                        math.floor((theirRoot.Position - refPos).Magnitude)
+                    )
+                end
+                entry.label.Text = text
+            end
+        end
+    end
+
+    local function espSetEnabled(on)
+        boombox.espEnabled = on
+        if on then
+            espRefresh()
+        else
+            for player in pairs(espTracked) do
+                espClear(player)
+            end
+        end
+        if boombox.updateLayout then
+            boombox.updateLayout()
+        end
+    end
+
+    -- Clear immediately on death/leave instead of waiting for the next tick,
+    -- so no highlight is left pointing at a destroyed character.
+    local espCharConns = {}
+    local function watchEspPlayer(player)
+        local oldConn = espCharConns[player]
+        if oldConn and oldConn.Connected then
+            oldConn:Disconnect()
+        end
+        espCharConns[player] = player.CharacterRemoving:Connect(function()
+            espClear(player)
+        end)
+    end
+    boombox.espReleaseConns = function()
+        roundRolesAlive = false
+        for p, c in pairs(espCharConns) do
+            if c.Connected then
+                c:Disconnect()
+            end
+            espCharConns[p] = nil
+        end
+    end
+    table.insert(connections, Players.PlayerRemoving:Connect(function(player)
+        local c = espCharConns[player]
+        if c then
+            if c.Connected then
+                c:Disconnect()
+            end
+            espCharConns[player] = nil
+        end
+        espClear(player)
+    end))
+    for _, player in ipairs(Players:GetPlayers()) do
+        watchEspPlayer(player)
+    end
+    table.insert(connections, Players.PlayerAdded:Connect(watchEspPlayer))
+
+    local _, visBody, visTitle = createGroupbox(vLeft, "VisualsEspBox", "Player ESP", 194, 1)
+    if visTitle then
+        visTitle.TextSize = 11
+    end
+    local espMasterBtn = Instance.new("TextButton")
+    local espLabelsBtn = Instance.new("TextButton")
+    local espDistBtn = Instance.new("TextButton")
+    local espFillBtn = Instance.new("TextButton")
+    local espRoleBtn = Instance.new("TextButton")
+    local setMaster = mountPillToggle(espMasterBtn, visBody, 0, "Enable ESP")
+    local setLabels = mountPillToggle(espLabelsBtn, visBody, 30, "Name Labels")
+    local setDist = mountPillToggle(espDistBtn, visBody, 60, "Distance")
+    local setFill = mountPillToggle(espFillBtn, visBody, 90, "Body Fill")
+    local setRole = mountPillToggle(espRoleBtn, visBody, 120, "Role ESP")
+    -- Slightly smaller row text for a lighter look
+    for _, btn in ipairs({ espMasterBtn, espLabelsBtn, espDistBtn, espFillBtn, espRoleBtn }) do
+        local lbl = btn:FindFirstChildOfClass("TextLabel")
+        if lbl then
+            lbl.TextSize = 10
+        end
+    end
+    setMaster(boombox.espEnabled)
+    setLabels(boombox.espLabels)
+    setDist(boombox.espDistance)
+    setFill(boombox.espFill)
+    setRole(boombox.espRole)
+
+    -- Public handle so the tab can be driven without clicking (useful for testing)
+    boombox.setEspEnabled = function(on)
+        espSetEnabled(on)
+        setMaster(on)
+    end
+
+    table.insert(connections, espMasterBtn.Activated:Connect(function()
+        espSetEnabled(not boombox.espEnabled)
+        setMaster(boombox.espEnabled)
+    end))
+    table.insert(connections, espLabelsBtn.Activated:Connect(function()
+        boombox.espLabels = not boombox.espLabels
+        setLabels(boombox.espLabels)
+        for player in pairs(espTracked) do
+            espClear(player)
+        end
+        espRefresh()
+        if boombox.pickupsRebuild then
+            pcall(boombox.pickupsRebuild)
+        end
+    end))
+    table.insert(connections, espDistBtn.Activated:Connect(function()
+        boombox.espDistance = not boombox.espDistance
+        setDist(boombox.espDistance)
+        espRefresh()
+        if boombox.pickupsRefresh then
+            pcall(boombox.pickupsRefresh)
+        end
+    end))
+    table.insert(connections, espFillBtn.Activated:Connect(function()
+        boombox.espFill = not boombox.espFill
+        setFill(boombox.espFill)
+        local t = if boombox.espFill then 0.72 else 1
+        for _, entry in pairs(espTracked) do
+            if entry.highlight and entry.highlight.Parent then
+                entry.highlight.FillTransparency = t
+            end
+        end
+        if boombox.pickupsSyncFill then
+            pcall(boombox.pickupsSyncFill)
+        end
+    end))
+    table.insert(connections, espRoleBtn.Activated:Connect(function()
+        boombox.espRole = not boombox.espRole
+        setRole(boombox.espRole)
+        -- Colours and labels are baked into each entry, so rebuild rather than patch.
+        for player in pairs(espTracked) do
+            espClear(player)
+        end
+        espRefresh()
+    end))
+
+    -- Desync freezes the position the server sees you at, which is not where your client
+    -- is. Drop a body-shaped ghost on the frozen spot so the difference is visible.
+    local frozenCF = nil
+    local ghostFolder = nil
+    local ghostModel = nil
+
+    local function ghostClear()
+        if ghostModel then
+            ghostModel:Destroy()
+            ghostModel = nil
+        end
+    end
+
+    local function ghostBuild()
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not char or not root or not frozenCF then
+            return
+        end
+        if not ghostFolder or not ghostFolder.Parent then
+            ghostFolder = Instance.new("Folder")
+            ghostFolder.Name = "BypassHubDesyncGhost"
+            ghostFolder.Parent = Workspace
+        end
+
+        -- Build detached, then swap in one step: a bad part can never leave a half ghost
+        -- or a visible gap where the old one used to be.
+        local model = Instance.new("Model")
+        model.Name = "DesyncGhost"
+        local rootCF = root.CFrame
+        for _, part in ipairs(char:GetChildren()) do
+            if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+                pcall(function()
+                    local ghost = part:Clone()
+                    -- The copy must not animate, collide, emit or weld anything. Note that
+                    -- a cloned Weld keeps pointing at the live character part, so leaving
+                    -- one in would pin you to the anchored copy.
+                    for _, child in ipairs(ghost:GetDescendants()) do
+                        if child:IsA("JointInstance") or child:IsA("WeldConstraint")
+                            or child:IsA("Constraint") or child:IsA("Attachment")
+                            or child:IsA("BaseScript") or child:IsA("Sound")
+                            or child:IsA("ParticleEmitter") or child:IsA("Trail")
+                            or child:IsA("Beam") or child:IsA("Fire")
+                            or child:IsA("Smoke") or child:IsA("Sparkles") then
+                            child:Destroy()
+                        end
+                    end
+                    ghost.Anchored = true
+                    ghost.CanCollide = false
+                    ghost.CanTouch = false
+                    ghost.CanQuery = false
+                    ghost.Massless = true
+                    -- Outlines only draw on visible geometry, so the copy stays opaque and
+                    -- the Highlight supplies the amber wash.
+                    ghost.Transparency = 0
+                    ghost.CFrame = frozenCF * rootCF:ToObjectSpace(part.CFrame)
+                    ghost.Parent = model
+                end)
+            end
+        end
+
+        -- Belt and braces: a joint left in the copy would link it to your live body and
+        -- anchor you to it, so drop whatever survived the strip above.
+        for _, child in ipairs(model:GetDescendants()) do
+            if child:IsA("JointInstance") or child:IsA("WeldConstraint") then
+                child:Destroy()
+            end
+        end
+
+        local outline = Instance.new("Highlight")
+        outline.Name = "DesyncGhostOutline"
+        outline.Adornee = model
+        outline.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        outline.FillColor = Color3.fromRGB(255, 170, 40)
+        outline.FillTransparency = 0.45
+        outline.OutlineColor = Color3.fromRGB(255, 170, 40)
+        outline.OutlineTransparency = 0
+        outline.Parent = model
+
+        ghostClear()
+        model.Parent = ghostFolder
+        ghostModel = model
+    end
+
+    local function syncDesyncGhost()
+        if desyncEnv().desync ~= true then
+            if frozenCF or ghostModel or (ghostFolder and ghostFolder.Parent) then
+                frozenCF = nil
+                ghostClear()
+                if ghostFolder and ghostFolder.Parent then
+                    ghostFolder:Destroy()
+                end
+                ghostFolder = nil
+            end
+            return
+        end
+        if not frozenCF then
+            local char = LocalPlayer.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if not root then
+                return
+            end
+            -- Every movement send from here on is blanked, so this is the spot the
+            -- server keeps.
+            frozenCF = root.CFrame
+            ghostBuild()
+            return
+        end
+        -- Respawn or a lost model: rebuild the same pose at the same frozen spot.
+        if not ghostModel or not ghostModel.Parent then
+            ghostBuild()
+        end
+    end
+    boombox.desyncGhostRelease = function()
+        frozenCF = nil
+        ghostClear()
+        if ghostFolder and ghostFolder.Parent then
+            ghostFolder:Destroy()
+        end
+        ghostFolder = nil
+    end
+
+    local lastEspRefresh = 0
+    table.insert(connections, RunService.Heartbeat:Connect(function()
+        if os.clock() - lastEspRefresh < 0.25 then
+            return
+        end
+        lastEspRefresh = os.clock()
+        pcall(espRefresh)
+        -- Keeps the ghost attached to the frozen spot across respawns, and catches a
+        -- flag flipped by a raw snippet rather than the pill.
+        pcall(syncDesyncGhost)
+    end))
+
+    -- Role colour legend, so the outline colours are readable without guessing.
+    local _, roleBody = createGroupbox(vRight, "VisualsRoleBox", "Role Colors", 208, 1)
+    local roleOrder = { "MURDERER", "SHERIFF", "HERO", "INNOCENT", "DEAD", "UNKNOWN" }
+    for idx, key in ipairs(roleOrder) do
+        local style = ROLE_STYLES[key]
+        local row = Instance.new("Frame")
+        row.Name = "Role" .. key
+        row.Size = UDim2.new(1, 0, 0, 20)
+        row.Position = UDim2.new(0, 0, 0, (idx - 1) * 22)
+        row.BackgroundTransparency = 1
+        row.Parent = roleBody
+
+        local dot = Instance.new("Frame")
+        dot.Size = UDim2.new(0, 10, 0, 10)
+        dot.Position = UDim2.new(0, 0, 0.5, -5)
+        dot.BackgroundColor3 = style.fill
+        dot.BorderSizePixel = 0
+        dot.Parent = row
+        addCorner(dot, 5)
+        addStroke(dot, style.outline, 1)
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -18, 1, 0)
+        lbl.Position = UDim2.new(0, 18, 0, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.RobotoMono
+        lbl.Text = if style.tag ~= "" then style.tag else "Unresolved"
+        lbl.TextColor3 = Color3.fromRGB(198, 198, 210)
+        lbl.TextSize = 10
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = row
+    end
+
+    local roleHint = Instance.new("TextLabel")
+    roleHint.Size = UDim2.new(1, 0, 0, 34)
+    roleHint.Position = UDim2.new(0, 0, 0, 132)
+    roleHint.BackgroundTransparency = 1
+    roleHint.Font = Enum.Font.RobotoMono
+    roleHint.Text = "Live round data (CurrentRoundClient), with tool/Alive fallback."
+    roleHint.TextColor3 = Color3.fromRGB(128, 128, 140)
+    roleHint.TextSize = 10
+    roleHint.TextWrapped = true
+    roleHint.TextXAlignment = Enum.TextXAlignment.Left
+    roleHint.TextYAlignment = Enum.TextYAlignment.Top
+    roleHint.Parent = roleBody
+
+    -- ==========================================
+    -- Desync tab: desync toggle
+    -- ==========================================
+    local ds = boombox.desync
+
+    local _, dsBody = createGroupbox(dLeft, "DesyncBox", "Desync", 110, 1)
+
+    local dsToggleBtn = Instance.new("TextButton")
+    local setDsToggle = mountPillToggle(dsToggleBtn, dsBody, 0, "Enable Desync")
+    local dsPillLbl = dsToggleBtn:FindFirstChildOfClass("TextLabel")
+    if dsPillLbl then
+        dsPillLbl.TextSize = 10
+    end
+
+    local dsStatus = Instance.new("TextLabel")
+    dsStatus.Name = "DesyncStatus"
+    dsStatus.Size = UDim2.new(1, 0, 0, 34)
+    dsStatus.Position = UDim2.new(0, 0, 0, 34)
+    dsStatus.BackgroundTransparency = 1
+    dsStatus.Font = Enum.Font.RobotoMono
+    dsStatus.Text = ""
+    dsStatus.TextColor3 = Color3.fromRGB(128, 128, 140)
+    dsStatus.TextSize = 10
+    dsStatus.TextWrapped = true
+    dsStatus.TextXAlignment = Enum.TextXAlignment.Left
+    dsStatus.TextYAlignment = Enum.TextYAlignment.Top
+    dsStatus.Parent = dsBody
+
+    local function dsSync()
+        ds.enabled = desyncEnv().desync == true
+        setDsToggle(ds.enabled)
+        dsStatus.Text = if ds.enabled
+            then "ON - server holds your last position. Toggle off to resync."
+            else "Server holds your last reported position."
+        dsStatus.TextColor3 = if ds.enabled
+            then Color3.fromRGB(245, 158, 11)
+            else Color3.fromRGB(128, 128, 140)
+        -- Keeps the sidebar label (Basic / Basic [Desync]) in step with the flag.
+        if boombox.updateLayout then
+            boombox.updateLayout()
+        end
+        -- Same tick, so the ghost appears/disappears the moment the pill is clicked
+        -- instead of waiting for the next heartbeat.
+        pcall(syncDesyncGhost)
+    end
+    boombox.desyncSync = dsSync
+
+    table.insert(connections, dsToggleBtn.Activated:Connect(function()
+        local ok, err = boombox.desync.set(not ds.enabled)
+        dsSync()
+        if not boombox.desync.notify then
+            return
+        end
+        if not ok then
+            boombox.desync.notify("Desync unavailable: " .. tostring(err), Color3.fromRGB(230, 90, 90))
+            return
+        end
+        boombox.desync.notify(
+            if ds.enabled then "Desync ON (server position frozen)" else "Desync OFF (movement restored)",
+            if ds.enabled then Color3.fromRGB(245, 158, 11) else Color3.fromRGB(46, 204, 113)
+        )
+    end))
+
+    -- Hook lives for the whole session and the toggle only flips the flag, so on/off
+    -- is instant and can never half-apply.
+    local dsInstalled, dsInstallErr = boombox.desync.install()
+    ds.hooked = dsInstalled
+    dsSync()
+    if not dsInstalled then
+        dsStatus.Text = "Unavailable: " .. tostring(dsInstallErr)
+        dsStatus.TextColor3 = Color3.fromRGB(230, 90, 90)
+    end
+
+    -- ==========================================
+    -- Basic tab: pickup ESP (coins + dropped guns)
+    -- ==========================================
+    local CollectionService = game:GetService("CollectionService")
+
+    for _, old in ipairs(container:GetChildren()) do
+        if old.Name == "VisualsPickups" then
+            old:Destroy()
+        end
+    end
+    local pickupFolder = Instance.new("Folder")
+    pickupFolder.Name = "VisualsPickups"
+    pickupFolder.Parent = container
+    boombox.pickupFolder = pickupFolder
+
+    local PICKUP_STYLES = {
+        Coin = { fill = Color3.fromRGB(255, 200, 60), outline = Color3.fromRGB(255, 226, 130), tag = "Coin" },
+        Gun = { fill = Color3.fromRGB(120, 220, 255), outline = Color3.fromRGB(190, 240, 255), tag = "Gun" },
+    }
+
+    local pickupTracked = {}
+    local coinContainerHighlights = {}
+
+    -- Coins are parts tagged ServerCoinPart (verified live: CoinContainer.Coin_Server),
+    -- where Coin_Server and CoinVisual have Transparency = 1 and the visible coin geometry
+    -- is CoinVisual.MainCoin + CoinVisual.2Part (MeshParts, Transparency = 0 when uncollected).
+    -- Collected coins stay in CoinContainer with Collected = true and MainCoin.Transparency = 1.
+    -- Use 1 shared Highlight on the CoinContainer Model (matching Human ESP's style) so every
+    -- opaque coin mesh gets fill + outline using 1 Highlight slot instead of hitting Roblox's 31-cap.
+    local function coinTargets(wanted, coinContainers, refPos)
+        local maxDist = boombox.espMaxDistance
+        for _, part in ipairs(CollectionService:GetTagged("ServerCoinPart")) do
+            if part:IsDescendantOf(Workspace) and part:GetAttribute("Collected") ~= true then
+                local visual = part:FindFirstChild("CoinVisual")
+                local mainMesh = visual and visual:FindFirstChild("MainCoin")
+                if mainMesh and mainMesh:IsA("BasePart") and mainMesh.Transparency >= 1 then
+                    continue
+                end
+                local target = if mainMesh and mainMesh:IsA("BasePart")
+                    then mainMesh
+                    elseif visual and visual:IsA("BasePart") then visual
+                    else part
+                if maxDist > 0 and refPos and (target.Position - refPos).Magnitude > maxDist then
+                    continue
+                end
+                wanted[target] = "Coin"
+                local parentModel = part.Parent
+                if parentModel and parentModel:IsA("Model") then
+                    coinContainers[parentModel] = true
+                end
+            end
+        end
+    end
+
+    -- Track dropped gun via DescendantAdded/Removing (O(1) on tick) with FindFirstChild fallback.
+    -- Matches MM2's map-parented GunDrop (BasePart/Model) and any loose top-level Gun tool.
+    local cachedGunDrop = nil
+    local function isDroppedGunInstance(inst)
+        if not inst or not inst.Parent then
+            return false
+        end
+        if inst.Name == "GunDrop" and (inst:IsA("BasePart") or inst:IsA("Model")) then
+            return true
+        end
+        if inst.Name == "Gun" and inst.Parent == Workspace and inst:FindFirstChild("Shoot") ~= nil then
+            return true
+        end
+        return false
+    end
+
+    local function findDroppedGun()
+        if cachedGunDrop and cachedGunDrop.Parent and isDroppedGunInstance(cachedGunDrop) then
+            return cachedGunDrop
+        end
+        cachedGunDrop = nil
+        local found = Workspace:FindFirstChild("GunDrop", true)
+        if found and (found:IsA("BasePart") or found:IsA("Model")) then
+            cachedGunDrop = found
+            return found
+        end
+        for _, inst in ipairs(Workspace:GetChildren()) do
+            if inst.Name == "Gun" and inst:FindFirstChild("Shoot") ~= nil then
+                cachedGunDrop = inst
+                return inst
+            end
+        end
+        return nil
+    end
+
+    local function localPlayerHasWeapon(kind)
+        local char = LocalPlayer.Character
+        local containers = {}
+        local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+        if bp then
+            table.insert(containers, bp)
+        end
+        if char then
+            table.insert(containers, char)
+        end
+        for _, cont in ipairs(containers) do
+            for _, child in ipairs(cont:GetChildren()) do
+                if child:IsA("Tool") then
+                    local lower = child.Name:lower()
+                    if kind == "gun" and (lower:find("gun") or lower:find("revolver")) then
+                        return true
+                    elseif kind == "knife" and lower:find("knife") then
+                        return true
+                    end
+                end
+            end
+        end
+        return false
+    end
+
+    local gunGrabbing = false
+    local lastGunGrabAt = 0
+
+    local function grabDroppedGun(manualTrigger)
+        if gunGrabbing then
+            return false, "Already grabbing gun"
+        end
+        if not manualTrigger and (os.clock() - lastGunGrabAt) < 0.8 then
+            return false, "Grab on cooldown"
+        end
+        if localPlayerHasWeapon("gun") then
+            return false, "You already have the gun"
+        end
+        if localPlayerHasWeapon("knife") then
+            return false, "Murderer cannot pick up the gun"
+        end
+        if LocalPlayer:GetAttribute("Alive") == false then
+            return false, "Wait until you are alive in a round"
+        end
+
+        local dropped = findDroppedGun()
+        if not dropped then
+            return false, "No dropped gun found"
+        end
+        local touchPart = if dropped:IsA("BasePart")
+            then dropped
+            else (dropped:FindFirstChild("Handle") or dropped:FindFirstChildWhichIsA("BasePart", true))
+        if not touchPart or not touchPart:IsA("BasePart") then
+            return false, "Dropped gun has no touchable part"
+        end
+
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not hrp or not hum or hum.Health <= 0 then
+            return false, "No alive character"
+        end
+
+        gunGrabbing = true
+        lastGunGrabAt = os.clock()
+
+        local grabbed = false
+        local okExec, execErr = pcall(function()
+            local touchFn = if typeof(firetouchinterest) == "function"
+                then firetouchinterest
+                elseif typeof(fire_touch_interest) == "function" then fire_touch_interest
+                else nil
+
+            -- Method 1: Potassium-native firetouchinterest (silent, no teleport)
+            if touchFn and touchPart.Parent and hrp.Parent then
+                pcall(function()
+                    touchFn(hrp, touchPart, 0)
+                    task.wait()
+                    touchFn(hrp, touchPart, 1)
+                end)
+                local deadline = os.clock() + 0.14
+                while os.clock() < deadline do
+                    if localPlayerHasWeapon("gun") or not touchPart.Parent or not dropped.Parent then
+                        grabbed = true
+                        break
+                    end
+                    task.wait(0.02)
+                end
+            end
+
+            -- Method 2: Micro-teleport onto GunDrop and snap right back if server distance check ignored firetouchinterest
+            if not grabbed and touchPart.Parent and dropped.Parent and hrp.Parent and hum.Health > 0 then
+                local originalCF = hrp.CFrame
+                teleportSafe(hrp, touchPart.CFrame + Vector3.new(0, 1, 0))
+                local deadline = os.clock() + 0.18
+                while os.clock() < deadline do
+                    if localPlayerHasWeapon("gun") or not touchPart.Parent or not dropped.Parent then
+                        grabbed = true
+                        break
+                    end
+                    if touchFn and touchPart.Parent and hrp.Parent then
+                        pcall(function()
+                            touchFn(hrp, touchPart, 0)
+                            touchFn(hrp, touchPart, 1)
+                        end)
+                    end
+                    RunService.Heartbeat:Wait()
+                    if hrp.Parent and touchPart.Parent then
+                        teleportSafe(hrp, touchPart.CFrame + Vector3.new(0, 1, 0))
+                    end
+                end
+                if hrp.Parent then
+                    teleportSafe(hrp, originalCF)
+                end
+                grabbed = grabbed or localPlayerHasWeapon("gun") or not dropped.Parent
+            end
+        end)
+
+        gunGrabbing = false
+        if not okExec then
+            return false, tostring(execErr)
+        end
+        if grabbed then
+            if boombox.notify then
+                boombox.notify("Grabbed dropped gun!", Color3.fromRGB(120, 220, 255))
+            end
+            return true, "Grabbed dropped gun!"
+        end
+        return false, "Could not grab dropped gun"
+    end
+    boombox.grabDroppedGun = grabDroppedGun
+
+    table.insert(connections, Workspace.DescendantAdded:Connect(function(desc)
+        if isDroppedGunInstance(desc) then
+            cachedGunDrop = desc
+            if boombox.gunEsp and boombox.pickupsRefresh then
+                task.defer(function()
+                    pcall(boombox.pickupsRefresh)
+                end)
+            end
+            if boombox.autoGrabGun then
+                task.delay(0.04, function()
+                    if boombox.autoGrabGun then
+                        grabDroppedGun(false)
+                    end
+                end)
+            end
+        end
+    end))
+    table.insert(connections, Workspace.DescendantRemoving:Connect(function(desc)
+        if desc == cachedGunDrop then
+            cachedGunDrop = nil
+            if boombox.gunEsp and boombox.pickupsRefresh then
+                task.defer(function()
+                    pcall(boombox.pickupsRefresh)
+                end)
+            end
+        end
+    end))
+
+    local function pickupAdornee(inst)
+        if inst:IsA("BasePart") then
+            if inst.Transparency >= 1 then
+                for _, d in ipairs(inst:GetDescendants()) do
+                    if d:IsA("BasePart") and d.Transparency < 1 then
+                        return d
+                    end
+                end
+            end
+            return inst
+        end
+        local handle = inst:FindFirstChild("Handle")
+        if handle and handle:IsA("BasePart") then
+            return handle
+        end
+        if inst:IsA("Model") or inst:IsA("Tool") then
+            local part = (inst:IsA("Model") and inst.PrimaryPart) or inst:FindFirstChildWhichIsA("BasePart", true)
+            if part then
+                return part
+            end
+        end
+        return nil
+    end
+
+    local function pickupClear(inst)
+        local entry = pickupTracked[inst]
+        if not entry then return end
+        for _, obj in pairs(entry) do
+            if typeof(obj) == "Instance" and obj.Parent then
+                obj:Destroy()
+            end
+        end
+        pickupTracked[inst] = nil
+    end
+
+    local function pickupBuild(inst, kind, needsHighlight)
+        pickupClear(inst)
+        local adornee = pickupAdornee(inst)
+        if not adornee then
+            return
+        end
+        local style = PICKUP_STYLES[kind]
+
+        local highlight = nil
+        if needsHighlight then
+            highlight = Instance.new("Highlight")
+            highlight.Adornee = adornee
+            highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            highlight.FillColor = style.fill
+            highlight.FillTransparency = if boombox.espFill then 0.72 else 1
+            highlight.OutlineColor = style.outline
+            highlight.OutlineTransparency = 0.15
+            highlight.Parent = pickupFolder
+        end
+
+        local billboard, label = nil, nil
+        if boombox.espLabels then
+            billboard = Instance.new("BillboardGui")
+            billboard.Adornee = adornee
+            billboard.Size = UDim2.fromOffset(145, 24)
+            billboard.StudsOffset = Vector3.new(0, 1.7, 0)
+            billboard.AlwaysOnTop = true
+            billboard.Parent = pickupFolder
+
+            label = Instance.new("TextLabel")
+            label.BackgroundTransparency = 1
+            label.Size = UDim2.fromScale(1, 1)
+            label.Font = Enum.Font.GothamMedium
+            label.TextSize = 14
+            label.TextColor3 = style.outline
+            label.TextStrokeTransparency = 0.45
+            label.Text = style.tag
+            label.Parent = billboard
+        end
+
+        pickupTracked[inst] = {
+            highlight = highlight,
+            billboard = billboard,
+            label = label,
+            adornee = adornee,
+            kind = kind,
+        }
+    end
+
+    local pickupCounts = { coins = 0, guns = 0 }
+
+    local function pickupsSyncFill()
+        local fillT = if boombox.espFill then 0.72 else 1
+        for _, hl in pairs(coinContainerHighlights) do
+            if hl and hl.Parent then
+                hl.FillTransparency = fillT
+            end
+        end
+        for _, entry in pairs(pickupTracked) do
+            if entry.highlight and entry.highlight.Parent then
+                entry.highlight.FillTransparency = fillT
+            end
+        end
+    end
+    boombox.pickupsSyncFill = pickupsSyncFill
+
+    local function pickupsRefresh()
+        local myChar = LocalPlayer.Character
+        local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+        local cam = Workspace.CurrentCamera
+        local refPos = if isFreeCam and cam then cam.CFrame.Position elseif myRoot then myRoot.Position else nil
+
+        local wanted = {}
+        local coinContainers = {}
+        if boombox.coinEsp then
+            coinTargets(wanted, coinContainers, refPos)
+        end
+        if boombox.gunEsp then
+            local dropped = findDroppedGun()
+            if dropped then
+                wanted[dropped] = "Gun"
+            end
+        end
+
+        local fillT = if boombox.espFill then 0.72 else 1
+        for containerModel, hl in pairs(coinContainerHighlights) do
+            if not coinContainers[containerModel] or not containerModel.Parent then
+                if hl and hl.Parent then
+                    hl:Destroy()
+                end
+                coinContainerHighlights[containerModel] = nil
+            else
+                hl.FillTransparency = fillT
+            end
+        end
+        for containerModel in pairs(coinContainers) do
+            if not coinContainerHighlights[containerModel] then
+                local style = PICKUP_STYLES.Coin
+                local hl = Instance.new("Highlight")
+                hl.Adornee = containerModel
+                hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                hl.FillColor = style.fill
+                hl.FillTransparency = fillT
+                hl.OutlineColor = style.outline
+                hl.OutlineTransparency = 0.15
+                hl.Parent = pickupFolder
+                coinContainerHighlights[containerModel] = hl
+            end
+        end
+
+        for inst in pairs(pickupTracked) do
+            if not wanted[inst] or not inst.Parent then
+                pickupClear(inst)
+            end
+        end
+
+        pickupCounts.coins, pickupCounts.guns = 0, 0
+
+        for inst, kind in pairs(wanted) do
+            local entry = pickupTracked[inst]
+            if not entry then
+                -- Coins under a highlighted CoinContainer Model share that container's single Highlight.
+                local coveredByContainer = kind == "Coin"
+                    and (
+                        (inst.Parent and coinContainers[inst.Parent])
+                        or (inst.Parent and inst.Parent.Parent and coinContainers[inst.Parent.Parent])
+                        or (inst.Parent and inst.Parent.Parent and inst.Parent.Parent.Parent and coinContainers[inst.Parent.Parent.Parent])
+                    )
+                pickupBuild(inst, kind, not coveredByContainer)
+                entry = pickupTracked[inst]
+            end
+            if entry then
+                if entry.label then
+                    local text = PICKUP_STYLES[kind].tag
+                    if boombox.espDistance and refPos then
+                        text = string.format(
+                            "%s  |  %d",
+                            text,
+                            math.floor((entry.adornee.Position - refPos).Magnitude)
+                        )
+                    end
+                    entry.label.Text = text
+                end
+                if kind == "Coin" then
+                    pickupCounts.coins += 1
+                else
+                    pickupCounts.guns += 1
+                end
+            end
+        end
+    end
+    boombox.pickupsRefresh = pickupsRefresh
+    boombox.pickupsRebuild = function()
+        for inst in pairs(pickupTracked) do
+            pickupClear(inst)
+        end
+        pickupsRefresh()
+    end
+
+    local lastPickupRefresh = 0
+    table.insert(connections, RunService.Heartbeat:Connect(function()
+        if os.clock() - lastPickupRefresh < 0.25 then
+            return
+        end
+        lastPickupRefresh = os.clock()
+        pcall(pickupsRefresh)
+        if boombox.autoGrabGun and not gunGrabbing and findDroppedGun() then
+            task.spawn(grabDroppedGun, false)
+        end
+        if boombox.pickupSync then
+            pcall(boombox.pickupSync)
+        end
+    end))
+
+    -- Item ESP (Coin ESP + Dropped Gun ESP) lives in Visuals under Player ESP.
+    local _, itemEspBody = createGroupbox(vLeft, "ItemEspBox", "Item ESP", 132, 2)
+    local coinBtn = Instance.new("TextButton")
+    local gunBtn = Instance.new("TextButton")
+    local setCoin = mountPillToggle(coinBtn, itemEspBody, 0, "Coin ESP")
+    local setGun = mountPillToggle(gunBtn, itemEspBody, 30, "Dropped Gun ESP")
+    for _, btn in ipairs({ coinBtn, gunBtn }) do
+        local lbl = btn:FindFirstChildOfClass("TextLabel")
+        if lbl then
+            lbl.TextSize = 10
+        end
+    end
+    setCoin(boombox.coinEsp)
+    setGun(boombox.gunEsp)
+
+    local itemEspStatus = Instance.new("TextLabel")
+    itemEspStatus.Name = "ItemEspStatus"
+    itemEspStatus.Size = UDim2.new(1, 0, 0, 26)
+    itemEspStatus.Position = UDim2.new(0, 0, 0, 62)
+    itemEspStatus.BackgroundTransparency = 1
+    itemEspStatus.Font = Enum.Font.RobotoMono
+    itemEspStatus.Text = ""
+    itemEspStatus.TextColor3 = Color3.fromRGB(128, 128, 140)
+    itemEspStatus.TextSize = 10
+    itemEspStatus.TextWrapped = true
+    itemEspStatus.TextXAlignment = Enum.TextXAlignment.Left
+    itemEspStatus.TextYAlignment = Enum.TextYAlignment.Top
+    itemEspStatus.Parent = itemEspBody
+
+    -- Gun Pickup actions live on the Pickups tab.
+    local _, pickBody = createGroupbox(pLeft, "PickupsBox", "Gun Pickup", 134, 1)
+    local autoGrabBtn = Instance.new("TextButton")
+    local grabNowBtn = Instance.new("TextButton")
+    local setAutoGrab = mountPillToggle(autoGrabBtn, pickBody, 0, "Auto Grab Gun")
+    local agLbl = autoGrabBtn:FindFirstChildOfClass("TextLabel")
+    if agLbl then
+        agLbl.TextSize = 10
+    end
+    setAutoGrab(boombox.autoGrabGun)
+
+    grabNowBtn.Name = "GrabGunNowBtn"
+    grabNowBtn.Size = UDim2.new(1, 0, 0, 24)
+    grabNowBtn.Position = UDim2.new(0, 0, 0, 32)
+    grabNowBtn.Parent = pickBody
+    styleActionButton(grabNowBtn, "Grab Gun Now")
+
+    local pickStatus = Instance.new("TextLabel")
+    pickStatus.Name = "PickupsStatus"
+    pickStatus.Size = UDim2.new(1, 0, 0, 26)
+    pickStatus.Position = UDim2.new(0, 0, 0, 62)
+    pickStatus.BackgroundTransparency = 1
+    pickStatus.Font = Enum.Font.RobotoMono
+    pickStatus.Text = ""
+    pickStatus.TextColor3 = Color3.fromRGB(128, 128, 140)
+    pickStatus.TextSize = 10
+    pickStatus.TextWrapped = true
+    pickStatus.TextXAlignment = Enum.TextXAlignment.Left
+    pickStatus.TextYAlignment = Enum.TextYAlignment.Top
+    pickStatus.Parent = pickBody
+
+    local lastCoinUi, lastGunUi, lastAutoGrabUi, lastVisBadge, lastPickBadge = nil, nil, nil, nil, nil
+    local function pickupSync()
+        if lastCoinUi ~= boombox.coinEsp then
+            lastCoinUi = boombox.coinEsp
+            setCoin(boombox.coinEsp)
+        end
+        if lastGunUi ~= boombox.gunEsp then
+            lastGunUi = boombox.gunEsp
+            setGun(boombox.gunEsp)
+        end
+        if lastAutoGrabUi ~= boombox.autoGrabGun then
+            lastAutoGrabUi = boombox.autoGrabGun
+            setAutoGrab(boombox.autoGrabGun)
+        end
+        local visOn = boombox.espEnabled or boombox.coinEsp or boombox.gunEsp
+        local pickOn = boombox.autoGrabGun or boombox.coinFarm
+        if lastVisBadge ~= visOn or lastPickBadge ~= pickOn then
+            lastVisBadge = visOn
+            lastPickBadge = pickOn
+            if boombox.updateLayout then
+                boombox.updateLayout()
+            end
+        end
+
+        local espParts = {}
+        if boombox.coinEsp then
+            table.insert(espParts, pickupCounts.coins .. " coin" .. (pickupCounts.coins == 1 and "" or "s"))
+        end
+        if boombox.gunEsp then
+            table.insert(espParts, pickupCounts.guns .. " gun" .. (pickupCounts.guns == 1 and "" or "s"))
+        end
+        if #espParts == 0 then
+            itemEspStatus.Text = "Both off."
+            itemEspStatus.TextColor3 = Color3.fromRGB(128, 128, 140)
+        else
+            itemEspStatus.Text = "Tracked: " .. table.concat(espParts, "  |  ")
+            itemEspStatus.TextColor3 = Color3.fromRGB(255, 226, 130)
+        end
+
+        if boombox.autoGrabGun then
+            pickStatus.Text = if findDroppedGun() then "Gun on ground - grabbing..." else "Auto Grab ON - watching for GunDrop."
+            pickStatus.TextColor3 = Color3.fromRGB(120, 220, 255)
+        else
+            pickStatus.Text = "Auto Grab OFF."
+            pickStatus.TextColor3 = Color3.fromRGB(128, 128, 140)
+        end
+    end
+    boombox.pickupSync = pickupSync
+
+    table.insert(connections, coinBtn.Activated:Connect(function()
+        boombox.coinEsp = not boombox.coinEsp
+        pickupSync()
+        pcall(pickupsRefresh)
+        if boombox.notify then
+            boombox.notify(
+                if boombox.coinEsp then "Coin ESP ON" else "Coin ESP OFF",
+                if boombox.coinEsp then Color3.fromRGB(255, 200, 60) else Color3.fromRGB(46, 204, 113)
+            )
+        end
+    end))
+    table.insert(connections, gunBtn.Activated:Connect(function()
+        boombox.gunEsp = not boombox.gunEsp
+        pickupSync()
+        pcall(pickupsRefresh)
+        if boombox.notify then
+            boombox.notify(
+                if boombox.gunEsp then "Dropped Gun ESP ON" else "Dropped Gun ESP OFF",
+                if boombox.gunEsp then Color3.fromRGB(120, 220, 255) else Color3.fromRGB(46, 204, 113)
+            )
+        end
+    end))
+    table.insert(connections, autoGrabBtn.Activated:Connect(function()
+        boombox.autoGrabGun = not boombox.autoGrabGun
+        pickupSync()
+        if boombox.autoGrabGun then
+            task.spawn(grabDroppedGun, false)
+        end
+        if boombox.notify then
+            boombox.notify(
+                if boombox.autoGrabGun then "Auto Grab Gun ON" else "Auto Grab Gun OFF",
+                if boombox.autoGrabGun then Color3.fromRGB(120, 220, 255) else Color3.fromRGB(46, 204, 113)
+            )
+        end
+    end))
+    table.insert(connections, grabNowBtn.Activated:Connect(function()
+        task.spawn(function()
+            local ok, msg = grabDroppedGun(true)
+            if not ok and boombox.notify then
+                boombox.notify(msg or "No dropped gun found", Color3.fromRGB(241, 196, 15))
+            end
+        end)
+    end))
+
+    pickupSync();
+
+    -- ==========================================
+    -- Pickups tab (right column): Surface Coin Collector (above-ground, active murderer kiting)
+    -- ==========================================
+    (function()
+    local FARM_MURDERER_AVOID = 38
+    local FARM_PANIC_RADIUS = 38
+    local FARM_SAFE_RADIUS = 56
+    local FARM_FLEE_SPEED = 28
+    local FARM_CLUSTER_RADIUS = 14
+    local FARM_CLUSTER_BONUS = 15
+    local FARM_TOUCH_DIST = 4.5
+    local FARM_GRAB_RADIUS = 7
+    local FARM_MAX_DIST = 1200
+    local FARM_FAIL_COOLDOWN = 3
+    local FARM_CAP_DEFAULT = 40
+    local FARM_CAP_ELITE = 50
+    local FARM_SPEEDS = { 18, 21, 26 }
+
+    local farmAlive = true
+    local farmActiveTween = nil
+    local farmVisited = {}
+    local farmEvading = false
+    local farmTouching = false
+    local farmNoCollideConn = nil
+    local farmOrigCollide = setmetatable({}, { __mode = "k" })
+    local farmStateText = "Auto Collect OFF."
+    local farmStateColor = Color3.fromRGB(128, 128, 140)
+
+    local function farmCancelTween()
+        if farmActiveTween then
+            pcall(function()
+                farmActiveTween:Cancel()
+            end)
+            farmActiveTween = nil
+        end
+    end
+
+    local function farmApplyNoCollideOnce()
+        local char = LocalPlayer.Character
+        if not char then return end
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BasePart") then
+                if farmOrigCollide[d] == nil then
+                    farmOrigCollide[d] = d.CanCollide
+                end
+                if d.CanCollide then
+                    pcall(function() d.CanCollide = false end)
+                end
+            end
+        end
+    end
+
+    local function farmSetGlideNoCollide(on)
+        if on then
+            farmApplyNoCollideOnce()
+            if not farmNoCollideConn then
+                farmNoCollideConn = RunService.Stepped:Connect(farmApplyNoCollideOnce)
+            end
+        else
+            if farmNoCollideConn then
+                farmNoCollideConn:Disconnect()
+                farmNoCollideConn = nil
+            end
+            for d, orig in pairs(farmOrigCollide) do
+                if d and d.Parent then
+                    pcall(function() d.CanCollide = orig end)
+                end
+                farmOrigCollide[d] = nil
+            end
+        end
+    end
+
+    local function farmSetBodyHold(on)
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if on then
+            if hrp and not hrp:FindFirstChild("BypassHubCoinHold") then
+                local bv = Instance.new("BodyVelocity")
+                bv.Name = "BypassHubCoinHold"
+                bv.Velocity = Vector3.zero
+                bv.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+                bv.Parent = hrp
+            end
+            farmSetGlideNoCollide(true)
+        else
+            local bv = hrp and hrp:FindFirstChild("BypassHubCoinHold")
+            if bv then
+                bv:Destroy()
+            end
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hum and hum.PlatformStand then
+                pcall(function() hum.PlatformStand = false end)
+            end
+            farmSetGlideNoCollide(false)
+        end
+    end
+
+    local function farmReadHudCoins()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local mg = pg and pg:FindFirstChild("MainGUI")
+        local bags = mg and mg:FindFirstChild("Game") and mg.Game:FindFirstChild("CoinBags")
+        local cont = bags and bags:FindFirstChild("Container")
+        if not cont then
+            return 0
+        end
+        local total = 0
+        for _, v in ipairs(cont:GetChildren()) do
+            if v:IsA("Frame") and v.Visible then
+                local cf = v:FindFirstChild("CurrencyFrame")
+                local icon = cf and cf:FindFirstChild("Icon")
+                local label = icon and icon:FindFirstChild("Coins")
+                if label and label:IsA("TextLabel") then
+                    total += tonumber(label.Text) or 0
+                end
+            end
+        end
+        return total
+    end
+
+    local function farmBagCount()
+        local hudCoins = farmReadHudCoins()
+        if hudCoins > 0 then
+            return hudCoins
+        end
+        local pd = boombox.getRoundPlayerData and boombox.getRoundPlayerData()
+        local me = pd and pd[LocalPlayer.Name]
+        if type(me) == "table" and me.Coins ~= nil then
+            return tonumber(me.Coins) or 0
+        end
+        return 0
+    end
+
+    local function farmBagCap()
+        return if LocalPlayer:GetAttribute("Elite") == true then FARM_CAP_ELITE else FARM_CAP_DEFAULT
+    end
+
+    local function farmIsLocalAliveInRound()
+        local pd = boombox.getRoundPlayerData and boombox.getRoundPlayerData()
+        local me = pd and pd[LocalPlayer.Name]
+        if type(me) == "table" then
+            return me.Dead ~= true and me.Killed ~= true
+        end
+        return LocalPlayer:GetAttribute("Alive") == true
+    end
+
+    local function farmGetThreatPositions()
+        local mode = boombox.coinFarmAvoidMode
+        if mode == "OFF" then
+            return {}
+        end
+        local wantSheriff = (mode == "BOTH")
+        local positions = {}
+        local pd = boombox.getRoundPlayerData and boombox.getRoundPlayerData()
+        if pd then
+            for name, data in pairs(pd) do
+                if type(data) == "table" and data.Dead ~= true and data.Killed ~= true and name ~= LocalPlayer.Name then
+                    local isThreat = (data.Role == "Murderer") or (wantSheriff and (data.Role == "Sheriff" or data.Role == "Hero"))
+                    if isThreat then
+                        local p = Players:FindFirstChild(name)
+                        local hrp = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                        if hrp then
+                            positions[#positions + 1] = hrp.Position
+                        end
+                    end
+                end
+            end
+        end
+        if #positions > 0 then
+            return positions
+        end
+        if boombox.detectRole then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LocalPlayer and p.Character then
+                    local ok, r = pcall(boombox.detectRole, p)
+                    local isThreat = ok and (r == "MURDERER" or (wantSheriff and (r == "SHERIFF" or r == "HERO")))
+                    if isThreat then
+                        local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+                        if hrp then
+                            positions[#positions + 1] = hrp.Position
+                        end
+                    end
+                end
+            end
+        end
+        return positions
+    end
+
+    local function farmNearestThreatFromList(fromPos, threats)
+        local bestPos, bestDist = nil, math.huge
+        for _, tPos in ipairs(threats) do
+            local d = (tPos - fromPos).Magnitude
+            if d < bestDist then
+                bestPos, bestDist = tPos, d
+            end
+        end
+        return bestPos, bestDist
+    end
+
+    local function farmNearestThreat(fromPos)
+        return farmNearestThreatFromList(fromPos, farmGetThreatPositions())
+    end
+
+    local function farmCoinAvailable(coin)
+        return coin ~= nil
+            and coin.Parent ~= nil
+            and coin:IsDescendantOf(Workspace)
+            and coin:GetAttribute("Collected") ~= true
+            and coin:FindFirstChild("TouchInterest") ~= nil
+    end
+
+    local function farmCoinPos(coin)
+        local vis = coin:FindFirstChild("CoinVisual")
+        local mc = vis and vis:FindFirstChild("MainCoin")
+        if mc and mc:IsA("BasePart") then
+            return mc.Position
+        end
+        if vis and vis:IsA("BasePart") then
+            return vis.Position
+        end
+        return coin.Position
+    end
+
+    local function farmPickCoin(hrp, fleeMode, avoidDist)
+        local now = os.clock()
+        local minAvoid = avoidDist or FARM_MURDERER_AVOID
+        local threats = farmGetThreatPositions()
+        local threatPos = farmNearestThreatFromList(hrp.Position, threats)
+        local pool = {}
+        for _, c in ipairs(CollectionService:GetTagged("ServerCoinPart")) do
+            if farmCoinAvailable(c) and (fleeMode or (farmVisited[c] or 0) < now) then
+                local parentName = c.Parent and c.Parent.Parent and c.Parent.Parent.Name:lower() or ""
+                if not parentName:find("lobby") then
+                    local pos = farmCoinPos(c)
+                    local d = (pos - hrp.Position).Magnitude
+                    if d <= FARM_MAX_DIST then
+                        local _, tDist = farmNearestThreatFromList(pos, threats)
+                        pool[#pool + 1] = {
+                            coin = c,
+                            pos = pos,
+                            dist = d,
+                            tDist = tDist,
+                        }
+                    end
+                end
+            end
+        end
+        if #pool == 0 then
+            return nil
+        end
+
+        if fleeMode and threatPos then
+            local farthest, farthestDist = nil, -1
+            for _, a in ipairs(pool) do
+                if a.tDist > farthestDist then
+                    farthest, farthestDist = a.coin, a.tDist
+                end
+            end
+            return farthest
+        end
+
+        local best, bestScore = nil, math.huge
+        for _, a in ipairs(pool) do
+            if a.tDist >= minAvoid then
+                local neighbours = 0
+                for _, b in ipairs(pool) do
+                    if b ~= a and (b.pos - a.pos).Magnitude <= FARM_CLUSTER_RADIUS then
+                        neighbours += 1
+                    end
+                end
+                local score = a.dist - FARM_CLUSTER_BONUS * math.min(neighbours, 3)
+                if score < bestScore then
+                    best, bestScore = a.coin, score
+                end
+            end
+        end
+        if best then
+            return best
+        end
+
+        -- Fallback: if every coin is inside avoid radius, head to the coin farthest from the threat.
+        local farthest, farthestDist = nil, -1
+        for _, a in ipairs(pool) do
+            if a.tDist > farthestDist then
+                farthest, farthestDist = a.coin, a.tDist
+            end
+        end
+        return farthest
+    end
+
+    local function farmTouchNearby(hrp)
+        local touchFn = if typeof(firetouchinterest) == "function"
+            then firetouchinterest
+            elseif typeof(fire_touch_interest) == "function" then fire_touch_interest
+            else nil
+        if not touchFn or not hrp or not hrp.Parent then
+            return
+        end
+        local touched = {}
+        for _, c in ipairs(CollectionService:GetTagged("ServerCoinPart")) do
+            if farmCoinAvailable(c) and (farmCoinPos(c) - hrp.Position).Magnitude <= FARM_GRAB_RADIUS then
+                table.insert(touched, c)
+                pcall(touchFn, hrp, c, 0)
+            end
+        end
+        if #touched > 0 then
+            task.wait(0.05)
+            for _, c in ipairs(touched) do
+                if hrp.Parent and c.Parent then
+                    pcall(touchFn, hrp, c, 1)
+                end
+            end
+        end
+    end
+
+    local function farmTweenToCoin(coin, isFleeing)
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not hrp or not farmCoinAvailable(coin) then
+            return false
+        end
+        local goalPos = farmCoinPos(coin) + Vector3.new(0, 1.5, 0)
+        local dist = (hrp.Position - goalPos).Magnitude
+        if dist > FARM_MAX_DIST then
+            return false
+        end
+
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum and not hum.PlatformStand then
+            pcall(function() hum.PlatformStand = true end)
+        end
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+
+        local flat = Vector3.new(goalPos.X - hrp.Position.X, 0, goalPos.Z - hrp.Position.Z)
+        local goalCF = (if flat.Magnitude > 0.1
+            then CFrame.lookAt(goalPos, goalPos + flat.Unit)
+            else CFrame.new(goalPos)) * CFrame.Angles(math.rad(90), 0, 0)
+
+        local baseSpeed = math.max(10, boombox.coinFarmSpeed or 21)
+        local speed = if isFleeing then math.max(baseSpeed, FARM_FLEE_SPEED) else baseSpeed
+        local duration = math.clamp(dist / speed, 0.08, 6.0)
+        local tw = TweenService:Create(hrp, TweenInfo.new(duration, Enum.EasingStyle.Linear), { CFrame = goalCF })
+        farmActiveTween = tw
+        tw:Play()
+
+        local t0 = os.clock()
+        local lastTouchCheck = 0
+        while tw.PlaybackState == Enum.PlaybackState.Playing do
+            RunService.Heartbeat:Wait()
+            if not farmAlive or not boombox.coinFarm or boombox.coinFarmMethod ~= "GLIDE" then
+                tw:Cancel()
+                break
+            end
+            if not hrp.Parent or not farmCoinAvailable(coin) then
+                tw:Cancel()
+                break
+            end
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            local now = os.clock()
+            if not farmTouching and (now - lastTouchCheck) >= 0.12 then
+                lastTouchCheck = now
+                farmTouching = true
+                task.spawn(function()
+                    pcall(farmTouchNearby, hrp)
+                    farmTouching = false
+                end)
+            end
+            local _, tNow = farmNearestThreat(hrp.Position)
+            if not isFleeing and tNow < FARM_PANIC_RADIUS then
+                tw:Cancel()
+                farmEvading = true
+                break
+            elseif isFleeing and tNow >= FARM_SAFE_RADIUS then
+                farmEvading = false
+            end
+            if (now - t0) > duration + 1.5 then
+                tw:Cancel()
+                break
+            end
+        end
+        if farmActiveTween == tw then
+            farmActiveTween = nil
+        end
+        return true
+    end
+
+    -- ----------------------------------------------------------------------
+    -- Under Map collect method
+    -- ----------------------------------------------------------------------
+    -- Instead of gliding to the coin, the character glides to six studs *below* it, so
+    -- the murderer has nothing to chase. Noclip (from farmSetBodyHold) is what lets the
+    -- root sit under the floor; the zero-force BodyVelocity stops it falling into the void
+    -- while it is down there.
+    local UNDER_HIDE_DEPTH = 5.5    -- studs below the coin while lying flat (~1.5 stud profile); server rejects past ~7
+    local UNDER_FLAT_ROT = CFrame.Angles(math.rad(90), 0, 0)
+    local UNDER_SPAWN_DIVE = 14     -- straight-down drop through the spawn floor
+    local UNDER_SPAWN_SPEED = 55    -- studs/s for that drop
+    local UNDER_SPAWN_HOLD = 0.5    -- float this long before farming
+    local UNDER_SPAWN_LIMIT = 8     -- give up hiding after this long and farm anyway
+    local UNDER_MAX_DIVES = 4       -- never sink more than this trying to clear a thick floor
+    local UNDER_PANIC_DEPTH = 12    -- extra dive when the murderer closes in
+    local UNDER_FULLBAG_DIVE = 10   -- extra drop when waiting out a round with a full bag
+    local UNDER_PANIC_RADIUS = 18
+    local UNDER_SAFE_RADIUS = 28
+    local UNDER_MAP_RADIUS = 2500   -- map pivot this close means we are on the round map
+
+    local underHidden = false       -- confirmed below the floor this round
+    local underAirSince = nil
+    local underHideStart = nil
+    local underDives = 0
+    local underPanic = false
+    local underFullBagHidden = false
+    local underSafeCF = nil         -- last surface stood on, for a safe release
+    local underLastChar = nil
+
+    local underTouchNearby
+
+    local function underClampY(y)
+        local voidY = Workspace.FallenPartsDestroyHeight
+        if type(voidY) == "number" and voidY == voidY and voidY > -1e6 then
+            return math.max(y, voidY + 25)
+        end
+        return y
+    end
+
+    local function underFlatCFrame(pos, fromPos)
+        local flat = if fromPos then Vector3.new(pos.X - fromPos.X, 0, pos.Z - fromPos.Z) else Vector3.zero
+        local base = if flat.Magnitude > 0.1 then CFrame.lookAt(pos, pos + flat.Unit) else CFrame.new(pos)
+        return base * UNDER_FLAT_ROT
+    end
+
+    local function underResetRound(char, hum)
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local staleSafe = underSafeCF ~= nil and hrp ~= nil and (underSafeCF.Position - hrp.Position).Magnitude > UNDER_MAP_RADIUS
+        if char == underLastChar and not staleSafe then
+            if underSafeCF == nil and hrp and hum and hum.FloorMaterial ~= Enum.Material.Air then
+                underSafeCF = hrp.CFrame
+            end
+            return
+        end
+        underLastChar = char
+        underHidden, underAirSince, underHideStart, underPanic = false, nil, nil, false
+        underFullBagHidden = false
+        underDives = 0
+        -- Only remember a CFrame we were actually standing on. The spawn CFrame can be
+        -- mid-air, and teleporting back to that later drops the character into the void.
+        underSafeCF = if hrp and hum and hum.FloorMaterial ~= Enum.Material.Air then hrp.CFrame else nil
+    end
+
+    -- Glide the root to a goal CFrame, bailing out on mode change, coin loss, or close threat.
+    local function underGlideCF(goalCF, duration, coin, checkThreat)
+        local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if not hrp then
+            return false
+        end
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+
+        local tw = TweenService:Create(hrp, TweenInfo.new(duration, Enum.EasingStyle.Linear), { CFrame = goalCF })
+        farmActiveTween = tw
+        tw:Play()
+
+        local completed = true
+        local t0 = os.clock()
+        local lastTouchCheck = 0
+        while tw.PlaybackState == Enum.PlaybackState.Playing do
+            RunService.Heartbeat:Wait()
+            if not farmAlive or not boombox.coinFarm or (boombox.coinFarmMethod ~= "UNDER" and not (coin == nil and boombox.coinFarmMethod == "GLIDE")) then
+                tw:Cancel()
+                completed = false
+                break
+            end
+            if not hrp.Parent then
+                tw:Cancel()
+                completed = false
+                break
+            end
+            if coin and not farmCoinAvailable(coin) then
+                tw:Cancel()
+                completed = false
+                break
+            end
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            local now = os.clock()
+            if checkThreat then
+                local _, tNow = farmNearestThreat(hrp.Position)
+                if tNow < UNDER_PANIC_RADIUS then
+                    tw:Cancel()
+                    underPanic = true
+                    completed = false
+                    break
+                end
+            end
+            if coin and not farmTouching and (now - lastTouchCheck) >= 0.12 then
+                lastTouchCheck = now
+                farmTouching = true
+                task.spawn(function()
+                    pcall(underTouchNearby, hrp)
+                    farmTouching = false
+                end)
+            end
+            if (now - t0) > duration + 2 then
+                tw:Cancel()
+                completed = false
+                break
+            end
+        end
+        if farmActiveTween == tw then
+            farmActiveTween = nil
+        end
+        return completed
+    end
+
+    -- From under the floor there is a gap, so a plain touch never registers. Nearby coins
+    -- are batched onto the root for the touch (client-side only) and put back if not credited.
+    underTouchNearby = function(hrp)
+        if not hrp or not hrp.Parent then
+            return
+        end
+        local touchFn = if typeof(firetouchinterest) == "function"
+            then firetouchinterest
+            elseif typeof(fire_touch_interest) == "function" then fire_touch_interest
+            else nil
+        if not touchFn then
+            return
+        end
+
+        local touched = {}
+        local hPos = hrp.Position
+        local maxVert = UNDER_HIDE_DEPTH + 4
+        for _, c in ipairs(CollectionService:GetTagged("ServerCoinPart")) do
+            if farmCoinAvailable(c) then
+                local cPos = farmCoinPos(c)
+                local dx = cPos.X - hPos.X
+                local dz = cPos.Z - hPos.Z
+                local dy = math.abs(cPos.Y - hPos.Y)
+                if (dx * dx + dz * dz) <= (FARM_GRAB_RADIUS * FARM_GRAB_RADIUS) and dy <= maxVert then
+                    local orig = c.CFrame
+                    pcall(function() c.CFrame = hrp.CFrame end)
+                    pcall(touchFn, hrp, c, 0)
+                    touched[#touched + 1] = { coin = c, orig = orig }
+                end
+            end
+        end
+        if #touched > 0 then
+            task.wait(0.06)
+            for _, entry in ipairs(touched) do
+                local c = entry.coin
+                if hrp.Parent and c.Parent then
+                    pcall(touchFn, hrp, c, 1)
+                end
+                if farmCoinAvailable(c) then
+                    pcall(function() c.CFrame = entry.orig end)
+                end
+            end
+        end
+    end
+
+    -- Detect whether the player is on the active round map (either near a CoinContainer map
+    -- model, or already teleported away from Lobby before CoinContainer spawns).
+    local function underOnRoundMap(hrp)
+        local lobbyModel = nil
+        for _, m in ipairs(workspace:GetChildren()) do
+            if m:IsA("Model") then
+                local lower = string.lower(m.Name)
+                if string.find(lower, "lobby") then
+                    lobbyModel = lobbyModel or m
+                elseif m:FindFirstChild("CoinContainer") then
+                    local ok, pivot = pcall(function()
+                        return m:GetPivot()
+                    end)
+                    if ok and (pivot.Position - hrp.Position).Magnitude <= UNDER_MAP_RADIUS then
+                        return true
+                    end
+                end
+            end
+        end
+        if lobbyModel then
+            local ok, pivot = pcall(function()
+                return lobbyModel:GetPivot()
+            end)
+            if ok and (pivot.Position - hrp.Position).Magnitude > 450 then
+                return true
+            end
+        end
+        return false
+    end
+
+    -- Start of round: drop through the spawn floor and do not go for a coin until the
+    -- Humanoid actually reports Air. A murderer waiting at spawn can knife you in the
+    -- seconds you are still standing on the surface.
+    local function underEnsureHidden(char, hrp, hum)
+        underResetRound(char, hum)
+        if underHidden then
+            return true
+        end
+        underHideStart = underHideStart or os.clock()
+
+        if hum.FloorMaterial == Enum.Material.Air then
+            underAirSince = underAirSince or os.clock()
+            if os.clock() - underAirSince >= UNDER_SPAWN_HOLD then
+                underHidden = true
+                pcall(function() hum.PlatformStand = true end)
+                return true
+            end
+        else
+            underAirSince = nil
+            if os.clock() - underHideStart > UNDER_SPAWN_LIMIT or underDives >= UNDER_MAX_DIVES then
+                -- Floor is thicker than one dive. Stop digging and let the glider handle
+                -- the rest; diving every iteration would sink the character into the void.
+                underHidden = true
+                pcall(function() hum.PlatformStand = true end)
+                return true
+            end
+            underDives += 1
+            underSafeCF = hrp.CFrame
+            local targetPos = Vector3.new(hrp.Position.X, underClampY(hrp.Position.Y - UNDER_SPAWN_DIVE), hrp.Position.Z)
+            local dur = math.clamp((hrp.Position - targetPos).Magnitude / UNDER_SPAWN_SPEED, 0.12, 0.5)
+            underGlideCF(underFlatCFrame(targetPos, nil), dur, nil, false)
+        end
+        return false
+    end
+
+    -- Two-phase L-path glide: always travel horizontally at the lower Y so multi-story
+    -- maps never cause diagonal clipping up through rooms.
+    local function farmGlideUnder(coin, checkThreat)
+        local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if not hrp or not farmCoinAvailable(coin) then
+            return false
+        end
+        local cPos = farmCoinPos(coin)
+        local goalPos = Vector3.new(cPos.X, underClampY(cPos.Y - UNDER_HIDE_DEPTH), cPos.Z)
+        local dist = (hrp.Position - goalPos).Magnitude
+        if dist > FARM_MAX_DIST then
+            return false
+        end
+
+        local speed = math.max(10, boombox.coinFarmSpeed or 21)
+        local dy = goalPos.Y - hrp.Position.Y
+        if math.abs(dy) > 3.5 then
+            if dy > 0 then
+                -- Going up to a higher floor: glide XZ at current low Y first, then rise straight up.
+                local midPos = Vector3.new(goalPos.X, hrp.Position.Y, goalPos.Z)
+                local d1 = (hrp.Position - midPos).Magnitude
+                if d1 > 0.5 then
+                    local ok1 = underGlideCF(underFlatCFrame(midPos, hrp.Position), math.clamp(d1 / speed, 0.1, 5), coin, checkThreat)
+                    if not ok1 then
+                        return false
+                    end
+                end
+                hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if not hrp or not farmCoinAvailable(coin) then
+                    return false
+                end
+                local d2 = (hrp.Position - goalPos).Magnitude
+                return underGlideCF(underFlatCFrame(goalPos, nil), math.clamp(d2 / math.max(speed, 28), 0.1, 2.5), coin, checkThreat)
+            else
+                -- Going down to a lower floor: drop straight down first, then glide XZ at goal Y.
+                local midPos = Vector3.new(hrp.Position.X, goalPos.Y, hrp.Position.Z)
+                local d1 = (hrp.Position - midPos).Magnitude
+                if d1 > 0.5 then
+                    local ok1 = underGlideCF(underFlatCFrame(midPos, nil), math.clamp(d1 / math.max(speed, 28), 0.1, 2.5), coin, checkThreat)
+                    if not ok1 then
+                        return false
+                    end
+                end
+                hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if not hrp or not farmCoinAvailable(coin) then
+                    return false
+                end
+                local d2 = (hrp.Position - goalPos).Magnitude
+                return underGlideCF(underFlatCFrame(goalPos, hrp.Position), math.clamp(d2 / speed, 0.1, 5), coin, checkThreat)
+            end
+        end
+
+        return underGlideCF(underFlatCFrame(goalPos, hrp.Position), math.clamp(dist / speed, 0.12, 5), coin, checkThreat)
+    end
+
+    -- Releasing the body hold while below the floor drops the character into the void and
+    -- kills it, so step back onto the last surface we stood on first. Guarded on
+    -- underHidden so a stale underSafeCF from an earlier round can never teleport you.
+    local function underReleaseToSurface()
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if underHidden and hrp and underSafeCF and hrp.Position.Y < underSafeCF.Position.Y - 6 then
+            pcall(function()
+                hrp.CFrame = underSafeCF + Vector3.new(0, 4, 0)
+                hrp.AssemblyLinearVelocity = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+            end)
+        end
+        if hum then
+            pcall(function() hum.PlatformStand = false end)
+        end
+        underHidden, underAirSince, underHideStart, underPanic = false, nil, nil, false
+        underFullBagHidden = false
+        underDives = 0
+        underSafeCF = nil
+        underLastChar = nil
+        farmSetBodyHold(false)
+    end
+
+    local _, farmBody = createGroupbox(pRight, "CoinFarmBox", "Coin Collector", 312, 1)
+    local farmMasterBtn = Instance.new("TextButton")
+    local farmMethodBtn = Instance.new("TextButton")
+    local farmAvoidBtn = Instance.new("TextButton")
+    local farmSpeedBtn = Instance.new("TextButton")
+    local farmFullBagBtn = Instance.new("TextButton")
+    local setFarmMaster = mountPillToggle(farmMasterBtn, farmBody, 0, "Auto Collect Coins")
+    local farmMethodVal = mountSelector(farmMethodBtn, farmBody, 30, "Collect Method")
+    local farmAvoidVal = mountSelector(farmAvoidBtn, farmBody, 80, "Avoid Filter")
+    local farmSpeedVal = mountSelector(farmSpeedBtn, farmBody, 130, "Glide Speed")
+    local farmFullBagVal = mountSelector(farmFullBagBtn, farmBody, 180, "Full Bag Action")
+    local fmLbl = farmMasterBtn:FindFirstChildOfClass("TextLabel")
+    if fmLbl then
+        fmLbl.TextSize = 10
+    end
+    setFarmMaster(boombox.coinFarm)
+
+    local farmStatus = Instance.new("TextLabel")
+    farmStatus.Name = "CoinFarmStatus"
+    farmStatus.Size = UDim2.new(1, 0, 0, 32)
+    farmStatus.Position = UDim2.new(0, 0, 0, 232)
+    farmStatus.BackgroundTransparency = 1
+    farmStatus.Font = Enum.Font.RobotoMono
+    farmStatus.Text = farmStateText
+    farmStatus.TextColor3 = farmStateColor
+    farmStatus.TextSize = 10
+    farmStatus.TextWrapped = true
+    farmStatus.TextXAlignment = Enum.TextXAlignment.Left
+    farmStatus.TextYAlignment = Enum.TextYAlignment.Top
+    farmStatus.Parent = farmBody
+
+    local lastFarmMasterUi = nil
+    local function farmSyncUi()
+        if lastFarmMasterUi ~= boombox.coinFarm then
+            lastFarmMasterUi = boombox.coinFarm
+            setFarmMaster(boombox.coinFarm)
+        end
+        if boombox.coinFarmMethod == "UNDER" then
+            farmMethodVal.Text = "Under Map (Hidden)"
+        else
+            farmMethodVal.Text = "Glide (Smooth)"
+        end
+        farmAvoidVal.Text = if boombox.coinFarmAvoidMode == "MURDERER"
+            then "Murderer Only"
+            elseif boombox.coinFarmAvoidMode == "BOTH" then "Murderer & Sheriff"
+            else "Off"
+        farmSpeedVal.Text = tostring(boombox.coinFarmSpeed) .. " studs/s"
+        farmFullBagVal.Text = if boombox.coinFarmFullBag == "RESET" then "Auto-Reset" else "Wait for Round"
+        farmStatus.Text = farmStateText
+        farmStatus.TextColor3 = farmStateColor
+        pickupSync()
+    end
+    boombox.coinFarmSync = farmSyncUi
+    farmSyncUi()
+
+    table.insert(connections, farmMasterBtn.Activated:Connect(function()
+        boombox.coinFarm = not boombox.coinFarm
+        if not boombox.coinFarm then
+            farmCancelTween()
+            underReleaseToSurface()
+            farmEvading = false
+            farmStateText = "Auto Collect OFF."
+            farmStateColor = Color3.fromRGB(128, 128, 140)
+        else
+            farmStateText = "Starting coin collector..."
+            farmStateColor = Color3.fromRGB(255, 226, 130)
+        end
+        farmSyncUi()
+        if boombox.notify then
+            boombox.notify(
+                if boombox.coinFarm then ("Coin Collector ON (" .. boombox.coinFarmMethod .. ")") else "Coin Collector OFF",
+                if boombox.coinFarm then Color3.fromRGB(255, 200, 60) else Color3.fromRGB(46, 204, 113)
+            )
+        end
+    end))
+    table.insert(connections, farmMethodBtn.Activated:Connect(function()
+        boombox.coinFarmMethod = if boombox.coinFarmMethod == "GLIDE" then "UNDER" else "GLIDE"
+        farmCancelTween()
+        -- Leaving UNDER while below the floor has to restore the surface first, or the
+        -- character drops into the void the moment the body hold is released.
+        underReleaseToSurface()
+        farmSyncUi()
+    end))
+    table.insert(connections, farmAvoidBtn.Activated:Connect(function()
+        if boombox.coinFarmAvoidMode == "MURDERER" then
+            boombox.coinFarmAvoidMode = "BOTH"
+        elseif boombox.coinFarmAvoidMode == "BOTH" then
+            boombox.coinFarmAvoidMode = "OFF"
+            farmEvading = false
+        else
+            boombox.coinFarmAvoidMode = "MURDERER"
+        end
+        farmSyncUi()
+    end))
+    table.insert(connections, farmSpeedBtn.Activated:Connect(function()
+        local idx = table.find(FARM_SPEEDS, boombox.coinFarmSpeed) or 2
+        boombox.coinFarmSpeed = FARM_SPEEDS[(idx % #FARM_SPEEDS) + 1]
+        farmSyncUi()
+    end))
+    table.insert(connections, farmFullBagBtn.Activated:Connect(function()
+        boombox.coinFarmFullBag = if boombox.coinFarmFullBag == "WAIT" then "RESET" else "WAIT"
+        farmSyncUi()
+    end))
+
+    boombox.coinFarmRelease = function()
+        farmAlive = false
+        boombox.coinFarm = false
+        farmCancelTween()
+        underReleaseToSurface()
+        table.clear(farmVisited)
+    end
+
+    local lastTrackedBag = 0
+    local fullBagResetDone = false
+
+    task.spawn(function()
+        while farmAlive do
+            -- Always track Session & All-Time coins even if collector is OFF.
+            local aliveNow = farmIsLocalAliveInRound()
+            local bagNow = if aliveNow then farmBagCount() else 0
+            if bagNow > lastTrackedBag then
+                local delta = bagNow - lastTrackedBag
+                boombox.sessionCoins += delta
+                boombox.allTimeCoins += delta
+                lastTrackedBag = bagNow
+                if boombox.saveConfig then
+                    pcall(boombox.saveConfig)
+                end
+            elseif bagNow < lastTrackedBag then
+                lastTrackedBag = bagNow
+            end
+
+            if not boombox.coinFarm then
+                farmCancelTween()
+                underReleaseToSurface()
+                fullBagResetDone = false
+                task.wait(0.35)
+                continue
+            end
+
+            local char = LocalPlayer.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if not hrp or not hum or hum.Health <= 0 or not aliveNow then
+                farmCancelTween()
+                -- Round over / dead: come back out from under the map before dropping the
+                -- hold, otherwise the release drops the character into the void.
+                underReleaseToSurface()
+                farmEvading = false
+                fullBagResetDone = false
+                table.clear(farmVisited)
+                farmStateText = "Waiting for next round..."
+                farmStateColor = Color3.fromRGB(142, 142, 156)
+                pcall(farmSyncUi)
+                task.wait(0.5)
+                continue
+            end
+
+            local cap = farmBagCap()
+            local have = bagNow
+            local method = boombox.coinFarmMethod
+            -- UNDER only makes sense on the round map. Hiding in the lobby sinks the
+            -- character through the lobby floor, and every coin is then out of range, so
+            -- it never recovers on its own.
+            if method == "UNDER" and not underOnRoundMap(hrp) then
+                underReleaseToSurface()
+                fullBagResetDone = false
+                farmEvading = false
+                farmStateText = string.format("Waiting for next round - bag %d/%d.", have, cap)
+                farmStateColor = Color3.fromRGB(142, 142, 156)
+                pcall(farmSyncUi)
+                task.wait(0.5)
+                continue
+            end
+            -- UNDER keeps the body held for the whole run: noclip is what keeps the
+            -- character under the floor, and the zero-force body stops the fall.
+            if method == "GLIDE" or method == "UNDER" then
+                farmSetBodyHold(true)
+            else
+                farmSetBodyHold(false)
+            end
+
+            if have >= cap then
+                farmCancelTween()
+                if method == "UNDER" or method == "GLIDE" then
+                    -- Stay held while hidden underground; releasing here would drop the
+                    -- character into the void and kill it.
+                    farmSetBodyHold(true)
+                else
+                    farmSetBodyHold(false)
+                end
+                table.clear(farmVisited)
+                if boombox.coinFarmFullBag == "RESET" and not fullBagResetDone then
+                    fullBagResetDone = true
+                    farmStateText = string.format("Bag full (%d/%d) - resetting.", have, cap)
+                    farmStateColor = Color3.fromRGB(110, 238, 162)
+                    pcall(farmSyncUi)
+                    pcall(function()
+                        hum.Health = 0
+                    end)
+                else
+                    if (method == "UNDER" or method == "GLIDE") and not underFullBagHidden and underOnRoundMap(hrp) then
+                        underFullBagHidden = true
+                        if not underHidden then
+                            underSafeCF = CFrame.new(hrp.Position)
+                            underHidden = true
+                        end
+                        pcall(function() hum.PlatformStand = true end)
+                        local dive = if method == "GLIDE" then (UNDER_SPAWN_DIVE + UNDER_FULLBAG_DIVE) else UNDER_FULLBAG_DIVE
+                        local deepPos = Vector3.new(hrp.Position.X, underClampY(hrp.Position.Y - dive), hrp.Position.Z)
+                        local dur = math.clamp((hrp.Position - deepPos).Magnitude / UNDER_SPAWN_SPEED, 0.25, 0.7)
+                        underGlideCF(underFlatCFrame(deepPos, nil), dur, nil, false)
+                    end
+                    farmStateText = string.format("Bag full (%d/%d) - hidden deep.", have, cap)
+                    farmStateColor = Color3.fromRGB(110, 238, 162)
+                    pcall(farmSyncUi)
+                end
+                task.wait(0.6)
+                continue
+            end
+            underFullBagHidden = false
+
+            local _, tDist = farmNearestThreat(hrp.Position)
+            if farmEvading and tDist >= FARM_SAFE_RADIUS then
+                farmEvading = false
+            elseif tDist < FARM_PANIC_RADIUS then
+                farmEvading = true
+            end
+
+            local underEscapeCoin = nil
+            if method == "UNDER" then
+                -- Get below the floor before touching a coin this round.
+                if not underEnsureHidden(char, hrp, hum) then
+                    farmStateText = string.format("Hiding... bag %d/%d.", have, cap)
+                    farmStateColor = Color3.fromRGB(255, 186, 112)
+                    pcall(farmSyncUi)
+                    task.wait(0.03)
+                    continue
+                end
+                -- Smoothly dive deeper when threatened; if a coin exists far from the threat,
+                -- glide horizontally at deep Y to farm it instead of sitting idle.
+                local threshold = if underPanic then UNDER_SAFE_RADIUS else UNDER_PANIC_RADIUS
+                if tDist < threshold then
+                    if not underPanic then
+                        underPanic = true
+                        local deepPos = Vector3.new(hrp.Position.X, underClampY(hrp.Position.Y - UNDER_PANIC_DEPTH), hrp.Position.Z)
+                        underGlideCF(underFlatCFrame(deepPos, nil), 0.25, nil, false)
+                    end
+                    local farCoin = farmPickCoin(hrp, true, UNDER_PANIC_RADIUS)
+                    local _, farThreatDist = if farCoin then farmNearestThreat(farmCoinPos(farCoin)) else nil, 0
+                    if farCoin and farThreatDist >= UNDER_PANIC_RADIUS and farThreatDist > tDist + 6 then
+                        underEscapeCoin = farCoin
+                    else
+                        farmStateText = string.format("Hidden deep (%.0f st) - bag %d/%d.", tDist, have, cap)
+                        farmStateColor = Color3.fromRGB(255, 140, 140)
+                        pcall(farmSyncUi)
+                        task.wait(0.15)
+                        continue
+                    end
+                else
+                    underPanic = false
+                end
+            end
+
+            local coin = underEscapeCoin or farmPickCoin(
+                hrp,
+                if method == "UNDER" then false else farmEvading,
+                if method == "UNDER" then UNDER_PANIC_RADIUS else FARM_MURDERER_AVOID
+            )
+            if not coin then
+                if method ~= "UNDER" then
+                    farmSetBodyHold(false)
+                end
+                farmStateText = string.format("Bag %d/%d - waiting for coins.", have, cap)
+                farmStateColor = Color3.fromRGB(241, 196, 15)
+                pcall(farmSyncUi)
+                task.wait(0.25)
+                continue
+            end
+
+            if underEscapeCoin then
+                farmStateText = string.format("Repositioning (%.0f st) - Bag %d/%d.", tDist, have, cap)
+                farmStateColor = Color3.fromRGB(255, 186, 112)
+            elseif farmEvading then
+                farmStateText = string.format("Evading (%.0f st) - Bag %d/%d.", tDist, have, cap)
+                farmStateColor = Color3.fromRGB(255, 140, 140)
+            else
+                farmStateText = string.format("Bag %d/%d - %s.", have, cap, method)
+                farmStateColor = Color3.fromRGB(255, 226, 130)
+            end
+            pcall(farmSyncUi)
+
+            -- UNDER aims below the coin, so proximity is measured against that
+            -- point, not the coin itself.
+            local goalPos = if method == "UNDER"
+                then Vector3.new(farmCoinPos(coin).X, underClampY(farmCoinPos(coin).Y - UNDER_HIDE_DEPTH), farmCoinPos(coin).Z)
+                else farmCoinPos(coin)
+            if (goalPos - hrp.Position).Magnitude <= FARM_TOUCH_DIST then
+                if method == "UNDER" then
+                    underTouchNearby(hrp)
+                else
+                    farmTouchNearby(hrp)
+                end
+            elseif method == "UNDER" then
+                farmGlideUnder(coin, underEscapeCoin == nil)
+                local afterChar = LocalPlayer.Character
+                local afterHrp = afterChar and afterChar:FindFirstChild("HumanoidRootPart")
+                if afterHrp then
+                    underTouchNearby(afterHrp)
+                end
+            else
+                farmTweenToCoin(coin, farmEvading)
+                local afterHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if afterHrp then
+                    farmTouchNearby(afterHrp)
+                end
+            end
+
+            if farmCoinAvailable(coin) then
+                farmVisited[coin] = os.clock() + FARM_FAIL_COOLDOWN
+            end
+            task.wait(0.04)
+        end
+    end)
+
+    end)();
+
+    -- ==========================================
+    -- TAB 6: UTILITY (Protection: Anti-AFK + Anti-Fling, Live Match Status)
+    -- ==========================================
+    (function()
+    local uLeft = boombox.utilityLeft
+    local uRight = boombox.utilityRight
+    if not uLeft or not uRight then
+        return
+    end
+
+    local VirtualUser = nil
+    pcall(function()
+        VirtualUser = game:GetService("VirtualUser")
+    end)
+
+    local utilAlive = true
+    local antiAfkConn = nil
+    local antiFlingConn = nil
+    local otherCollideSaved = setmetatable({}, { __mode = "k" })
+
+    local function setOtherPlayersNoCollide(disable)
+        if disable then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LocalPlayer and p.Character then
+                    for _, part in ipairs(p.Character:GetDescendants()) do
+                        if part:IsA("BasePart") then
+                            if otherCollideSaved[part] == nil then
+                                otherCollideSaved[part] = part.CanCollide
+                            end
+                            if part.CanCollide then
+                                pcall(function() part.CanCollide = false end)
+                            end
+                        end
+                    end
+                end
+            end
+        else
+            for part, orig in pairs(otherCollideSaved) do
+                if part and part.Parent then
+                    pcall(function() part.CanCollide = orig end)
+                end
+                otherCollideSaved[part] = nil
+            end
+        end
+    end
+
+    local function applyAntiAfk(on)
+        boombox.antiAfk = on == true
+        if antiAfkConn and antiAfkConn.Connected then
+            antiAfkConn:Disconnect()
+            antiAfkConn = nil
+        end
+        if boombox.antiAfk then
+            antiAfkConn = LocalPlayer.Idled:Connect(function()
+                if not boombox.antiAfk or not utilAlive then return end
+                if VirtualUser then
+                    pcall(function()
+                        VirtualUser:CaptureController()
+                        VirtualUser:ClickButton2(Vector2.zero)
+                    end)
+                end
+            end)
+        end
+    end
+
+    local function applyAntiFling(on)
+        boombox.antiFling = on == true
+        if antiFlingConn and antiFlingConn.Connected then
+            antiFlingConn:Disconnect()
+            antiFlingConn = nil
+        end
+        if boombox.antiFling then
+            setOtherPlayersNoCollide(true)
+            local lastScan = 0
+            antiFlingConn = RunService.Heartbeat:Connect(function()
+                if not boombox.antiFling or not utilAlive then return end
+                local now = os.clock()
+                if (now - lastScan) >= 0.4 then
+                    lastScan = now
+                    setOtherPlayersNoCollide(true)
+                end
+                local char = LocalPlayer.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    local lin = hrp.AssemblyLinearVelocity
+                    local ang = hrp.AssemblyAngularVelocity
+                    if lin.Magnitude > 140 then
+                        hrp.AssemblyLinearVelocity = Vector3.zero
+                    end
+                    if ang.Magnitude > 40 then
+                        hrp.AssemblyAngularVelocity = Vector3.zero
+                    end
+                end
+            end)
+        else
+            setOtherPlayersNoCollide(false)
+        end
+    end
+
+    -- Left column: Protection groupbox
+    local _, protBody = createGroupbox(uLeft, "ProtectionBox", "Protection", 168, 1)
+    local afkBtn = Instance.new("TextButton")
+    local flingBtn = Instance.new("TextButton")
+    local respawnBtn = Instance.new("TextButton")
+    local setAfk = mountPillToggle(afkBtn, protBody, 0, "Anti-AFK (No Idle Kick)")
+    local setFling = mountPillToggle(flingBtn, protBody, 30, "Anti-Fling Defense")
+    for _, btn in ipairs({ afkBtn, flingBtn }) do
+        local lbl = btn:FindFirstChildOfClass("TextLabel")
+        if lbl then
+            lbl.TextSize = 10
+        end
+    end
+    setAfk(boombox.antiAfk)
+    setFling(boombox.antiFling)
+
+    respawnBtn.Name = "InstantRespawnBtn"
+    respawnBtn.Size = UDim2.new(1, 0, 0, 24)
+    respawnBtn.Position = UDim2.new(0, 0, 0, 62)
+    respawnBtn.Parent = protBody
+    styleActionButton(respawnBtn, "Instant Respawn")
+
+    local protStatus = Instance.new("TextLabel")
+    protStatus.Name = "ProtectionStatus"
+    protStatus.Size = UDim2.new(1, 0, 0, 28)
+    protStatus.Position = UDim2.new(0, 0, 0, 92)
+    protStatus.BackgroundTransparency = 1
+    protStatus.Font = Enum.Font.RobotoMono
+    protStatus.Text = "Both off."
+    protStatus.TextColor3 = Color3.fromRGB(128, 128, 140)
+    protStatus.TextSize = 10
+    protStatus.TextWrapped = true
+    protStatus.TextXAlignment = Enum.TextXAlignment.Left
+    protStatus.TextYAlignment = Enum.TextYAlignment.Top
+    protStatus.Parent = protBody
+
+    local function syncProtectionUi()
+        setAfk(boombox.antiAfk)
+        setFling(boombox.antiFling)
+        local activeList = {}
+        if boombox.antiAfk then table.insert(activeList, "Anti-AFK") end
+        if boombox.antiFling then table.insert(activeList, "Anti-Fling") end
+        if #activeList == 0 then
+            protStatus.Text = "Both off."
+            protStatus.TextColor3 = Color3.fromRGB(128, 128, 140)
+        else
+            protStatus.Text = "Active: " .. table.concat(activeList, " + ")
+            protStatus.TextColor3 = Color3.fromRGB(110, 238, 162)
+        end
+        if boombox.updateLayout then
+            boombox.updateLayout()
+        end
+    end
+    boombox.setAntiAFK = function(on)
+        applyAntiAfk(on)
+        syncProtectionUi()
+    end
+    boombox.setAntiFling = function(on)
+        applyAntiFling(on)
+        syncProtectionUi()
+    end
+
+    table.insert(connections, afkBtn.Activated:Connect(function()
+        applyAntiAfk(not boombox.antiAfk)
+        syncProtectionUi()
+        if boombox.notify then
+            boombox.notify(
+                if boombox.antiAfk then "Anti-AFK ON" else "Anti-AFK OFF",
+                if boombox.antiAfk then Color3.fromRGB(110, 238, 162) else Color3.fromRGB(142, 142, 156)
+            )
+        end
+    end))
+    table.insert(connections, flingBtn.Activated:Connect(function()
+        applyAntiFling(not boombox.antiFling)
+        syncProtectionUi()
+        if boombox.notify then
+            boombox.notify(
+                if boombox.antiFling then "Anti-Fling ON" else "Anti-Fling OFF",
+                if boombox.antiFling then Color3.fromRGB(110, 238, 162) else Color3.fromRGB(142, 142, 156)
+            )
+        end
+    end))
+    table.insert(connections, respawnBtn.Activated:Connect(function()
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            hum.Health = 0
+            if boombox.notify then
+                boombox.notify("Respawning character...", Color3.fromRGB(241, 196, 15))
+            end
+        end
+    end))
+
+    -- Right column: Live Match Status groupbox
+    local _, matchBody = createGroupbox(uRight, "MatchInfoBox", "Live Match Status", 198, 1)
+    local function makeStatRow(nameStr, yPos, initialText, color)
+        local lbl = Instance.new("TextLabel")
+        lbl.Name = nameStr
+        lbl.Size = UDim2.new(1, 0, 0, 18)
+        lbl.Position = UDim2.new(0, 0, 0, yPos)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.RobotoMono
+        lbl.Text = initialText
+        lbl.TextColor3 = color or Color3.fromRGB(196, 196, 208)
+        lbl.TextSize = 10
+        lbl.TextTruncate = Enum.TextTruncate.AtEnd
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = matchBody
+        return lbl
+    end
+
+    local murdLbl = makeStatRow("MatchMurdererLbl", 0, "Murderer: -", Color3.fromRGB(255, 140, 140))
+    local sherLbl = makeStatRow("MatchSheriffLbl", 20, "Sheriff: -", Color3.fromRGB(150, 190, 255))
+    local gunDropLbl = makeStatRow("MatchGunDropLbl", 40, "Gun Dropped: NO", Color3.fromRGB(142, 142, 156))
+    local sessCoinsLbl = makeStatRow("MatchSessionCoinsLbl", 66, "Session Coins: 0", Color3.fromRGB(255, 226, 130))
+    local allCoinsLbl = makeStatRow("MatchAllCoinsLbl", 86, "All-Time Coins: 0", Color3.fromRGB(186, 164, 255))
+
+    local resetStatsBtn = Instance.new("TextButton")
+    resetStatsBtn.Name = "ResetSessionStatsBtn"
+    resetStatsBtn.Size = UDim2.new(1, 0, 0, 24)
+    resetStatsBtn.Position = UDim2.new(0, 0, 0, 114)
+    resetStatsBtn.Parent = matchBody
+    styleActionButton(resetStatsBtn, "Reset Session Coins")
+    table.insert(connections, resetStatsBtn.Activated:Connect(function()
+        boombox.sessionCoins = 0
+        sessCoinsLbl.Text = "Session Coins: 0"
+        if boombox.notify then
+            boombox.notify("Session coin counter reset", Color3.fromRGB(142, 142, 156))
+        end
+    end))
+
+    local lastMatchRefresh = 0
+    table.insert(connections, RunService.Heartbeat:Connect(function()
+        if not utilAlive then return end
+        local now = os.clock()
+        if (now - lastMatchRefresh) < 0.5 then return end
+        lastMatchRefresh = now
+
+        local murdName, sherName, sherTag = nil, nil, "Sheriff"
+        local pd = boombox.getRoundPlayerData and boombox.getRoundPlayerData()
+        if pd then
+            for name, data in pairs(pd) do
+                if type(data) == "table" and data.Dead ~= true and data.Killed ~= true then
+                    if data.Role == "Murderer" then
+                        murdName = name
+                    elseif data.Role == "Sheriff" then
+                        sherName = name
+                        sherTag = "Sheriff"
+                    elseif data.Role == "Hero" then
+                        sherName = name
+                        sherTag = "Hero"
+                    end
+                end
+            end
+        end
+        if (not murdName or not sherName) and boombox.detectRole then
+            for _, p in ipairs(Players:GetPlayers()) do
+                local ok, r = pcall(boombox.detectRole, p)
+                if ok then
+                    if r == "MURDERER" and not murdName then
+                        murdName = p.Name
+                    elseif (r == "SHERIFF" or r == "HERO") and not sherName then
+                        sherName = p.Name
+                        sherTag = if r == "HERO" then "Hero" else "Sheriff"
+                    end
+                end
+            end
+        end
+
+        murdLbl.Text = "Murderer: " .. (murdName or "-")
+        murdLbl.TextColor3 = if murdName then Color3.fromRGB(255, 110, 110) else Color3.fromRGB(128, 128, 140)
+        sherLbl.Text = sherTag .. ": " .. (sherName or "-")
+        sherLbl.TextColor3 = if sherName
+            then (if sherTag == "Hero" then Color3.fromRGB(120, 226, 255) else Color3.fromRGB(120, 175, 255))
+            else Color3.fromRGB(128, 128, 140)
+
+        local dropped = findDroppedGun() ~= nil
+        gunDropLbl.Text = if dropped then "Gun Dropped: YES!" else "Gun Dropped: NO"
+        gunDropLbl.TextColor3 = if dropped then Color3.fromRGB(255, 220, 60) else Color3.fromRGB(128, 128, 140)
+
+        sessCoinsLbl.Text = "Session Coins: " .. tostring(boombox.sessionCoins or 0)
+        allCoinsLbl.Text = "All-Time Coins: " .. tostring(boombox.allTimeCoins or 0)
+    end))
+
+    boombox.utilityRelease = function()
+        utilAlive = false
+        applyAntiAfk(false)
+        applyAntiFling(false)
+    end
+    end)()
 
     -- ==========================================
     -- TAB 1: SPRAY PAINT GROUPBOXES
@@ -2595,6 +5552,22 @@ local statusLabel = Instance.new("TextLabel");
     statusLabel.Parent = sBar
 end)()
 
+-- Mirror external getgenv().desync flips into the pill and sidebar badge.
+local lastDesyncTick = 0
+table.insert(connections, RunService.Heartbeat:Connect(function()
+    if not boombox.desyncSync then
+        return
+    end
+    local now = os.clock()
+    if now - lastDesyncTick < 0.35 then
+        return
+    end
+    lastDesyncTick = now
+    if (desyncEnv().desync == true) ~= boombox.desync.enabled then
+        pcall(boombox.desyncSync)
+    end
+end))
+
 local function setStatus(text, color, fromCooldownTicker)
     if not fromCooldownTicker then
         cooldownLoopToken += 1
@@ -2602,6 +5575,11 @@ local function setStatus(text, color, fromCooldownTicker)
     statusLabel.Text = "Bypass Hub  |  " .. tostring(text)
     statusLabel.TextColor3 = color or Color3.fromRGB(145, 145, 156)
 end
+
+-- The Desync tab is built inside the UI closure above, so it reaches the status bar
+-- through this handle instead of capturing setStatus before it exists.
+boombox.notify = setStatus
+boombox.desync.notify = setStatus
 
 -- Decal Pool UI Rendering & Persistence
 local poolRowRefs = {}
@@ -2636,6 +5614,7 @@ local function syncPoolAttribute()
                 boomboxAudioId = boombox.audioId,
                 boomboxAutoReplay = boombox.autoReplay,
                 boomboxNames = boombox.names,
+                allTimeCoins = boombox.allTimeCoins,
             })
         end)
         if encOk and type(payload) == "string" then
@@ -2646,6 +5625,7 @@ local function syncPoolAttribute()
         end
     end
 end
+boombox.saveConfig = syncPoolAttribute
 
 local function updatePoolModeVisual()
     if boombox.selectors.poolMode then
@@ -2665,23 +5645,37 @@ local function refreshPoolRowStyles()
     for id, refs in pairs(poolRowRefs) do
         local isCurrent = (id == activeTarget)
         local isLockedSingle = (poolMode == "SINGLE" and id == selectedDecalId)
-        if refs.row and refs.row.Parent then
-            refs.row.Visible = (q == "" or tostring(id):find(q, 1, true) ~= nil)
-            refs.row.BackgroundColor3 = if isLockedSingle
-                then Color3.fromRGB(20, 16, 32)
-                else Color3.fromRGB(13, 13, 16)
+        local visible = (q == "" or tostring(id):find(q, 1, true) ~= nil)
+
+        if refs._visible ~= visible then
+            refs._visible = visible
+            if refs.row and refs.row.Parent then
+                refs.row.Visible = visible
+            end
         end
-        if refs.stroke and refs.stroke.Parent then
-            refs.stroke.Transparency = 0
-            refs.stroke.Color = if isLockedSingle
-                then Color3.fromRGB(125, 85, 255)
-                elseif isCurrent then Color3.fromRGB(72, 58, 132)
-                else Color3.fromRGB(24, 24, 30)
-        end
-        if refs.label and refs.label.Parent then
-            refs.label.TextColor3 = if isCurrent
-                then Color3.fromRGB(186, 164, 255)
-                else Color3.fromRGB(212, 212, 222)
+
+        -- Restyle only rows whose state actually flipped. Per spray this touches the
+        -- previous and new highlight (2 rows) instead of the whole pool.
+        if refs._current ~= isCurrent or refs._locked ~= isLockedSingle then
+            refs._current = isCurrent
+            refs._locked = isLockedSingle
+            if refs.row and refs.row.Parent then
+                refs.row.BackgroundColor3 = if isLockedSingle
+                    then Color3.fromRGB(20, 16, 32)
+                    else Color3.fromRGB(13, 13, 16)
+            end
+            if refs.stroke and refs.stroke.Parent then
+                refs.stroke.Transparency = 0
+                refs.stroke.Color = if isLockedSingle
+                    then Color3.fromRGB(125, 85, 255)
+                    elseif isCurrent then Color3.fromRGB(72, 58, 132)
+                    else Color3.fromRGB(24, 24, 30)
+            end
+            if refs.label and refs.label.Parent then
+                refs.label.TextColor3 = if isCurrent
+                    then Color3.fromRGB(186, 164, 255)
+                    else Color3.fromRGB(212, 212, 222)
+            end
         end
     end
 end
@@ -2944,17 +5938,19 @@ local function executeConfirmedSpray(hrp, useSpray, getApproved, targetId, surfa
     local pinConn = nil
 
     local function syncPinHooks()
+        -- Both hooks reuse one guarded call: writing an identical CFrame twice per frame
+        -- was pure overhead. Only correct the position when it actually drifted.
+        local function pinHere()
+            if pinning and pinCF and hrp and hrp.Parent then
+                if (hrp.Position - pinCF.Position).Magnitude > 0.05 then
+                    teleportSafe(hrp, pinCF)
+                end
+            end
+        end
+
         if pinCF and not pinConn then
-            steppedConn = RunService.Stepped:Connect(function()
-                if pinning and pinCF and hrp and hrp.Parent then
-                    teleportSafe(hrp, pinCF)
-                end
-            end)
-            pinConn = RunService.Heartbeat:Connect(function()
-                if pinning and pinCF and hrp and hrp.Parent then
-                    teleportSafe(hrp, pinCF)
-                end
-            end)
+            steppedConn = RunService.Stepped:Connect(pinHere)
+            pinConn = RunService.Heartbeat:Connect(pinHere)
         end
         if pinCF and hrp and hrp.Parent then
             pinning = true
@@ -2968,12 +5964,13 @@ local function executeConfirmedSpray(hrp, useSpray, getApproved, targetId, surfa
     local spawned = false
     local elapsed = 0
     local approvalActive = true
+    local approvalRefused = false
     local approvedAt = if targetId == DEFAULT_DECAL_ID or not getApproved then os.clock() else nil
     local attrConns = {}
     local approveAttrKey = "__Approving_" .. tostring(targetId)
 
     local function fireImmediateSpray()
-        if spawned or not hrp or not hrp.Parent or not useSpray.Parent then return end
+        if spawned or approvalRefused or not hrp or not hrp.Parent or not useSpray.Parent then return end
         local originNow = if pinCF then pinCF.Position else hrp.Position
         if pinCF then
             teleportSafe(hrp, pinCF)
@@ -2982,7 +5979,7 @@ local function executeConfirmedSpray(hrp, useSpray, getApproved, targetId, surfa
     end
 
     local function ensureApprovalRunning()
-        if targetId == DEFAULT_DECAL_ID or not getApproved or approvedAt then
+        if targetId == DEFAULT_DECAL_ID or not getApproved or approvedAt or approvalRefused or isIdDead(targetId) then
             return
         end
         local cache = approvedPerRemote[useSpray]
@@ -3022,13 +6019,22 @@ local function executeConfirmedSpray(hrp, useSpray, getApproved, targetId, surfa
                         approvedPerRemote[useSpray] = c
                     end
                     c[targetId] = true
+                    deadIdStrikes[targetId] = nil
                     approvedAt = os.clock()
                     notifyRemoteApproved(useSpray, targetId)
                     break
                 end
-                task.wait(0.10)
+                if ok and res == false then
+                    -- Definitive refusal (or AssetCooldown): do not hammer the remote on subsequent frames.
+                    approvalRefused = true
+                    registerDeclinedId(targetId)
+                    break
+                end
+                -- 0.4s instead of 0.1s: the confirm window is >=1.1s, so this still lands
+                -- in time while issuing a quarter of the remote calls.
+                task.wait(0.40)
             end
-            if getApproved.Parent then
+            if useSpray.Parent then
                 useSpray:SetAttribute(approveAttrKey, nil)
             end
         end)
@@ -3097,16 +6103,19 @@ local function executeConfirmedSpray(hrp, useSpray, getApproved, targetId, surfa
     local seenTargetVersion = targetSwitchVersion
     local lockedMousePos = if followMouseInSpam then UserInputService:GetMouseLocation() else nil
 
-    while not spawned and hrp and hrp.Parent and (os.clock() - fireStart) < maxOverallTimeout do
+    while not spawned and not approvalRefused and hrp and hrp.Parent and useSpray.Parent and (os.clock() - fireStart) < maxOverallTimeout do
         local now = os.clock()
         if not approvedAt then
             local cache = approvedPerRemote[useSpray]
             if cache and cache[targetId] then
                 approvedAt = now
             else
-                -- Re-launch approval if Frame-0 pre-approval returned false transiently
+                -- Re-launch approval only if not refused
                 ensureApprovalRunning()
             end
+        end
+        if approvalRefused then
+            break
         end
         if approvedAt and (now - approvedAt) > postApprovalWindow and (now - fireStart) > postApprovalWindow then
             break
@@ -3122,7 +6131,7 @@ local function executeConfirmedSpray(hrp, useSpray, getApproved, targetId, surfa
         end
 
         -- Same-life spot pivot for Near Players / 1 Player / Random Spots (or immediately if user switched target player/mode!)
-        local targetSwitched = (targetSwitchVersion ~= seenTargetVersion)
+        local targetSwitched = allowRepickSpot and (targetSwitchVersion ~= seenTargetVersion)
         if targetSwitched then
             seenTargetVersion = targetSwitchVersion
         end
@@ -3306,17 +6315,111 @@ local function sprayAtMouse()
         setStatus(msg, if ok then Color3.fromRGB(46, 204, 113) else Color3.fromRGB(241, 196, 15))
         return ok
     else
-        local state = checkIdApproval(useSpray, getApproved, targetId)
-        if state == "rejected" then
-            setStatus("ID blocked or on 4s cooldown: " .. tostring(targetId), Color3.fromRGB(241, 196, 15))
-            return false
-        elseif state == "interrupted" then
-            setStatus("Approval timed out, try again", Color3.fromRGB(241, 196, 15))
-            return false
+        -- The server only accepts UseSpray for a decal that has been approved on the
+        -- current tool. Approve once (then cache), and always fire afterwards: live
+        -- testing showed a second spray of the same ID needs no re-approval, and that a
+        -- fire without any approval is silently dropped.
+        local cache = approvedPerRemote[useSpray]
+        if not cache then
+            cache = {}
+            approvedPerRemote[useSpray] = cache
+        end
+
+        if targetId ~= DEFAULT_DECAL_ID and not cache[targetId] and getApproved then
+            local done, approved = false, nil
+            task.spawn(function()
+                pcall(function()
+                    approved = getApproved:InvokeServer(targetId)
+                end)
+                done = true
+            end)
+            local approveDeadline = os.clock() + 1.5
+            while not done and os.clock() < approveDeadline and getApproved.Parent do
+                task.wait(0.03)
+            end
+            if approved == true then
+                cache[targetId] = true
+            elseif approved == false then
+                -- Definitive refusal (or AssetCooldown): stop before firing UseSpray and prune after enough strikes.
+                local strikes = registerDeclinedId(targetId)
+                if strikes >= DEAD_ID_STRIKES and targetId ~= DEFAULT_DECAL_ID and #decalPool > 1 then
+                    deadIdStrikes[targetId] = nil
+                    removeDecalFromPool(targetId)
+                    setStatus(
+                        "ID " .. tostring(targetId) .. " rejected by server - removed from pool",
+                        Color3.fromRGB(241, 196, 15)
+                    )
+                else
+                    setStatus(
+                        "ID " .. tostring(targetId) .. " refused by server (or 4s AssetCooldown)",
+                        Color3.fromRGB(241, 196, 15)
+                    )
+                end
+                return false
+            end
+        end
+
+        local before = {}
+        for part in pairs(activeSprays) do
+            before[part] = true
         end
         useSpray:FireServer(targetId, surfaceCFrame, hrp.Position)
         advanceOrderAfterSpray()
-        setStatus("Sprayed " .. tostring(targetId) .. "!", Color3.fromRGB(46, 204, 113))
+
+        -- Warm the approval for the ID rotation will use next, in the background. The
+        -- server needs approval before UseSpray, so doing it now removes that wait from
+        -- the next press instead of stalling it.
+        task.spawn(function()
+            local nextId = pickNextDecalId()
+            if nextId and nextId ~= targetId then
+                triggerInstantApprove(useSpray, getApproved, nextId)
+            end
+        end)
+
+        -- Confirm in the background on a ping-scaled window. Blocking the handler for up
+        -- to 1.2s made every press feel laggy and serialised rapid presses; the fire has
+        -- already been sent, so the UI can be released immediately.
+        local confirmWindow = math.clamp(getAdaptiveConfirmTimeout(), 0.6, 3.8)
+        task.spawn(function()
+            local confirmDeadline = os.clock() + confirmWindow
+            local confirmed = nil
+            while os.clock() < confirmDeadline do
+                for part in pairs(activeSprays) do
+                    if part and part.Parent and not before[part]
+                        and (part.Position - surfaceCFrame.Position).Magnitude < 5 then
+                        confirmed = part
+                        break
+                    end
+                end
+                if confirmed then break end
+                task.wait(0.05)
+            end
+
+            if confirmed then
+                setStatus("Sprayed " .. tostring(targetId) .. "!", Color3.fromRGB(46, 204, 113))
+                -- On a very thin panel the ray can hit the far/under face, producing a
+                -- decal that exists but is invisible from here. Wait out SprayCooldown
+                -- before re-firing on the flipped normal so the server accepts it.
+                if not sprayVisibleFromCamera(confirmed) then
+                    local waitCd = math.max(getRemainingCooldown(), 0)
+                    if waitCd > 0 then
+                        task.wait(waitCd + 0.1)
+                    end
+                    if useSpray.Parent and hrp and hrp.Parent and not isSpamming then
+                        local look = surfaceCFrame.LookVector
+                        local flipUp = if math.abs(look.Y) > 0.99 then Vector3.new(0, 0, -1) else Vector3.new(0, 1, 0)
+                        local flipped = CFrame.lookAt(surfaceCFrame.Position, surfaceCFrame.Position - look, flipUp)
+                        useSpray:FireServer(targetId, flipped, hrp.Position)
+                        setStatus("Sprayed " .. tostring(targetId) .. " (flipped to the visible face)", Color3.fromRGB(46, 204, 113))
+                    end
+                end
+            else
+                setStatus(
+                    "No spray appeared for " .. tostring(targetId) .. " - try a fresh spot",
+                    Color3.fromRGB(241, 196, 15)
+                )
+            end
+        end)
         return true
     end
 end
@@ -3398,7 +6501,10 @@ local function spamCycleForCharacter(char, token)
     myState.hrp = hrp
 
     -- Overlap TP physics sync with any remaining tool load (RTT-scaled so high-ping spawns never abort before SprayPaint replicates)
-    local useSpray, getApproved = preUseSpray, preGetApproved
+    local useSpray, getApproved = nil, nil
+    if preUseSpray and preUseSpray.Parent then
+        useSpray, getApproved = preUseSpray, preGetApproved
+    end
     if not useSpray then
         local prePinActive = pinCF ~= nil
         local preStepConn, preHeartConn = nil, nil
@@ -3463,7 +6569,10 @@ local function spamCycleForCharacter(char, token)
             end
         end
     )
-    if ok and not resetTriggeredEarly then
+    if activeCycleState == myState then
+        activeCycleState = nil
+    end
+    if not resetTriggeredEarly then
         advanceOrderAfterSpray()
     end
     if isSpamming and token == spamCycleToken then
@@ -3524,22 +6633,39 @@ end
 
 function boombox.updateLayout()
     local isBbTab = (boombox.activeTab == "BOOMBOX")
+    local isVisualsTab = (boombox.activeTab == "VISUALS")
+    local isPickupsTab = (boombox.activeTab == "PICKUPS")
+    local isDesyncTab = (boombox.activeTab == "DESYNC")
+    local isUtilityTab = (boombox.activeTab == "UTILITY")
+    local isSprayTab = (boombox.activeTab == "SPRAY")
     screenGui:SetAttribute("ActiveTab", boombox.activeTab)
 
     if boombox.sprayPage then
-        boombox.sprayPage.Visible = not isBbTab
+        boombox.sprayPage.Visible = isSprayTab
     end
     if boombox.boomboxPage then
         boombox.boomboxPage.Visible = isBbTab
+    end
+    if boombox.visualsPage then
+        boombox.visualsPage.Visible = isVisualsTab
+    end
+    if boombox.pickupsPage then
+        boombox.pickupsPage.Visible = isPickupsTab
+    end
+    if boombox.desyncPage then
+        boombox.desyncPage.Visible = isDesyncTab
+    end
+    if boombox.utilityPage then
+        boombox.utilityPage.Visible = isUtilityTab
     end
 
     local brightViolet = Color3.fromRGB(138, 98, 255)
     local dimViolet = Color3.fromRGB(108, 74, 218)
 
     if boombox.sprayTabBtn and boombox.tabIcons.spray then
-        boombox.sprayTabBtn.BackgroundTransparency = if isBbTab then 1 else 0
-        boombox.tabIcons.spray.label.TextColor3 = if isBbTab then Color3.fromRGB(142, 142, 154) else Color3.fromRGB(242, 242, 248)
-        local ic = if isBbTab then dimViolet else brightViolet
+        boombox.sprayTabBtn.BackgroundTransparency = if isSprayTab then 0 else 1
+        boombox.tabIcons.spray.label.TextColor3 = if isSprayTab then Color3.fromRGB(242, 242, 248) else Color3.fromRGB(142, 142, 154)
+        local ic = if isSprayTab then brightViolet else dimViolet
         for _, p in ipairs(boombox.tabIcons.spray.parts) do
             p.inst[p.prop] = ic
         end
@@ -3553,6 +6679,58 @@ function boombox.updateLayout()
             else Color3.fromRGB(142, 142, 154)
         local ic = if (isBbTab or boombox.active) then brightViolet else dimViolet
         for _, p in ipairs(boombox.tabIcons.boombox.parts) do
+            p.inst[p.prop] = ic
+        end
+    end
+    if boombox.visualsTabBtn and boombox.tabIcons.visuals then
+        local visOn = boombox.espEnabled or boombox.coinEsp or boombox.gunEsp
+        boombox.visualsTabBtn.BackgroundTransparency = if isVisualsTab then 0 else 1
+        boombox.tabIcons.visuals.label.Text = if visOn then "Visuals [ON]" else "Visuals"
+        boombox.tabIcons.visuals.label.TextColor3 = if isVisualsTab
+            then Color3.fromRGB(242, 242, 248)
+            elseif visOn then Color3.fromRGB(186, 164, 255)
+            else Color3.fromRGB(142, 142, 154)
+        local ic = if (isVisualsTab or visOn) then brightViolet else dimViolet
+        for _, p in ipairs(boombox.tabIcons.visuals.parts) do
+            p.inst[p.prop] = ic
+        end
+    end
+    if boombox.pickupsTabBtn and boombox.tabIcons.pickups then
+        local pickOn = boombox.autoGrabGun or boombox.coinFarm
+        boombox.pickupsTabBtn.BackgroundTransparency = if isPickupsTab then 0 else 1
+        boombox.tabIcons.pickups.label.Text = if pickOn then "Pickups [ON]" else "Pickups"
+        boombox.tabIcons.pickups.label.TextColor3 = if isPickupsTab
+            then Color3.fromRGB(242, 242, 248)
+            elseif pickOn then Color3.fromRGB(120, 220, 255)
+            else Color3.fromRGB(142, 142, 154)
+        local ic = if (isPickupsTab or pickOn) then brightViolet else dimViolet
+        for _, p in ipairs(boombox.tabIcons.pickups.parts) do
+            p.inst[p.prop] = ic
+        end
+    end
+    if boombox.desyncTabBtn and boombox.tabIcons.desync then
+        local dsOn = boombox.desync.enabled
+        boombox.desyncTabBtn.BackgroundTransparency = if isDesyncTab then 0 else 1
+        boombox.tabIcons.desync.label.Text = if dsOn then "Desync [ON]" else "Desync"
+        boombox.tabIcons.desync.label.TextColor3 = if isDesyncTab
+            then Color3.fromRGB(242, 242, 248)
+            elseif dsOn then Color3.fromRGB(255, 186, 112)
+            else Color3.fromRGB(142, 142, 154)
+        local ic = if (isDesyncTab or dsOn) then brightViolet else dimViolet
+        for _, p in ipairs(boombox.tabIcons.desync.parts) do
+            p.inst[p.prop] = ic
+        end
+    end
+    if boombox.utilityTabBtn and boombox.tabIcons.utility then
+        local utilOn = boombox.antiAfk or boombox.antiFling
+        boombox.utilityTabBtn.BackgroundTransparency = if isUtilityTab then 0 else 1
+        boombox.tabIcons.utility.label.Text = if utilOn then "Utility [ON]" else "Utility"
+        boombox.tabIcons.utility.label.TextColor3 = if isUtilityTab
+            then Color3.fromRGB(242, 242, 248)
+            elseif utilOn then Color3.fromRGB(110, 238, 162)
+            else Color3.fromRGB(142, 142, 154)
+        local ic = if (isUtilityTab or utilOn) then brightViolet else dimViolet
+        for _, p in ipairs(boombox.tabIcons.utility.parts) do
             p.inst[p.prop] = ic
         end
     end
@@ -3571,7 +6749,13 @@ function boombox.updateLayout()
 end
 
 function boombox.setTab(tabName)
-    if tabName ~= "SPRAY" and tabName ~= "BOOMBOX" then return end
+    -- Legacy BASIC alias maps to VISUALS so older scripts still work.
+    if tabName == "BASIC" then
+        tabName = "VISUALS"
+    end
+    if tabName ~= "SPRAY" and tabName ~= "BOOMBOX" and tabName ~= "VISUALS" and tabName ~= "PICKUPS" and tabName ~= "DESYNC" and tabName ~= "UTILITY" then
+        return
+    end
     boombox.activeTab = tabName
     if isMinimized then
         isMinimized = false
@@ -3883,7 +7067,7 @@ function boombox.validateAudio(audioId)
     end)
 
     local deadline = os.clock() + 4.5
-    while not finished and not probe.IsLoaded and os.clock() < deadline do
+    while not finished and not (probe.IsLoaded and probe.TimeLength > 0) and os.clock() < deadline do
         task.wait(0.04)
     end
 
@@ -3916,18 +7100,23 @@ function boombox.validateBatch(idList, labelPrefix)
 
     for _ = 1, workerCount do
         task.spawn(function()
-            while true do
-                local myIdx = nextIdx
-                if myIdx > total then
-                    break
+            local okWorker = pcall(function()
+                while true do
+                    local myIdx = nextIdx
+                    if myIdx > total then
+                        break
+                    end
+                    nextIdx += 1
+                    local st = boombox.validateAudio(idList[myIdx])
+                    outcomes[myIdx] = st
+                    doneCount += 1
+                    if labelPrefix and (doneCount == total or doneCount % 3 == 0) then
+                        setStatus(string.format("%s (%d/%d)...", labelPrefix, doneCount, total), Color3.fromRGB(168, 214, 255))
+                    end
                 end
-                nextIdx += 1
-                local st = boombox.validateAudio(idList[myIdx])
-                outcomes[myIdx] = st
-                doneCount += 1
-                if labelPrefix and (doneCount == total or doneCount % 3 == 0) then
-                    setStatus(string.format("%s (%d/%d)...", labelPrefix, doneCount, total), Color3.fromRGB(168, 214, 255))
-                end
+            end)
+            if not okWorker then
+                -- Ensure workersLeft always reaches 0 even on an unexpected error.
             end
             workersLeft -= 1
         end)
@@ -3978,7 +7167,7 @@ function boombox.scanPool(silentIfClean)
             end
         end
         if #toCheck > 0 then
-            boombox.validateBatch(toCheck, "Checking audios")
+            boombox.validateBatch(toCheck, if silentIfClean then nil else "Checking audios")
         end
 
         local removed = 0
@@ -4036,7 +7225,7 @@ function boombox.addTracksFromInput(rawText, playFirst)
         local validIds, rejected, timeouts = boombox.validateBatch(parsed, if #parsed > 1 then "Verifying audios" else nil)
         if #validIds == 0 then
             if timeouts > 0 and rejected == 0 then
-                setStatus("Audio check timed out — try again", Color3.fromRGB(241, 196, 15))
+                setStatus("Audio check timed out - try again", Color3.fromRGB(241, 196, 15))
             else
                 setStatus(
                     if #parsed == 1
@@ -4151,12 +7340,17 @@ function boombox.play(audioId, char, quiet)
     end
     id = math.floor(id)
     local key = tostring(id)
+    boombox.playToken += 1
+    local myPlayTok = boombox.playToken
 
     if boombox.validCache[key] ~= true then
         if not quiet then
             setStatus("Checking audio " .. key .. "...", Color3.fromRGB(168, 214, 255))
         end
         local st, reason = boombox.validateAudio(id)
+        if myPlayTok ~= boombox.playToken then
+            return false
+        end
         if st == "invalid" then
             local idx = table.find(boombox.pool, id)
             if idx then
@@ -4508,7 +7702,13 @@ updateTpSprayVisual()
 updateOverlapVisual()
 boombox.renderPool()
 if #boombox.pool > 0 then
-    boombox.scanPool(true)
+    -- Deferred: the scan fires up to 8 parallel HTTP validations. Running it on the load
+    -- tick competed with GUI construction, so give the UI a moment first.
+    task.delay(2, function()
+        pcall(function()
+            boombox.scanPool(true)
+        end)
+    end)
 end
 local needsInitialFreeCamAnchor = false
 if initialFreeCam then
@@ -4653,6 +7853,22 @@ table.insert(connections, boombox.boomboxTabBtn.Activated:Connect(function()
     boombox.setTab("BOOMBOX")
 end))
 
+table.insert(connections, boombox.visualsTabBtn.Activated:Connect(function()
+    boombox.setTab("VISUALS")
+end))
+
+table.insert(connections, boombox.pickupsTabBtn.Activated:Connect(function()
+    boombox.setTab("PICKUPS")
+end))
+
+table.insert(connections, boombox.desyncTabBtn.Activated:Connect(function()
+    boombox.setTab("DESYNC")
+end))
+
+table.insert(connections, boombox.utilityTabBtn.Activated:Connect(function()
+    boombox.setTab("UTILITY")
+end))
+
 table.insert(connections, boombox.playBtn.Activated:Connect(function()
     if boombox.active then
         boombox.stop(false)
@@ -4731,7 +7947,9 @@ end))
 
 table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if input.KeyCode == TOGGLE_UI_KEY then
-        screenGui.Enabled = not screenGui.Enabled
+        if not UserInputService:GetFocusedTextBox() then
+            screenGui.Enabled = not screenGui.Enabled
+        end
         return
     end
     if gameProcessed then return end
@@ -4742,16 +7960,137 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
     end
 end))
 
+-- Small public handle for automation / testing without touching internals
+_G.BypassHub = {
+    setTab = boombox.setTab,
+    setESP = boombox.setEspEnabled,
+    setESPMaxDistance = function(studs)
+        boombox.espMaxDistance = tonumber(studs) or 0
+    end,
+    -- Name -> role for every player with a character, using the same detection the
+    -- ESP runs. Ignores the Role ESP toggle so it can be used for scripting.
+    roles = function()
+        local out = {}
+        if type(boombox.detectRole) ~= "function" then
+            return out
+        end
+        for _, player in ipairs(Players:GetPlayers()) do
+            local ok, role = pcall(boombox.detectRole, player)
+            if ok then
+                out[player.Name] = role
+            end
+        end
+        return out
+    end,
+    setDesync = function(on)
+        local ok, err = boombox.desync.set(on)
+        if boombox.desyncSync then
+            pcall(boombox.desyncSync)
+        end
+        return ok, err
+    end,
+    isDesync = function()
+        return boombox.desync.enabled
+    end,
+    setDesyncPacket = function(id)
+        local n = tonumber(id)
+        if not n or n < 0 or n > 255 or math.floor(n) ~= n then
+            return false, "packet id must be a whole number 0-255"
+        end
+        boombox.desync.packetId = n
+        return true
+    end,
+    setCoinESP = function(on)
+        boombox.coinEsp = on == true
+        if boombox.pickupSync then
+            pcall(boombox.pickupSync)
+        end
+        if boombox.pickupsRefresh then
+            pcall(boombox.pickupsRefresh)
+        end
+    end,
+    setGunESP = function(on)
+        boombox.gunEsp = on == true
+        if boombox.pickupSync then
+            pcall(boombox.pickupSync)
+        end
+        if boombox.pickupsRefresh then
+            pcall(boombox.pickupsRefresh)
+        end
+    end,
+    setAutoGrabGun = function(on)
+        boombox.autoGrabGun = on == true
+        if boombox.pickupSync then
+            pcall(boombox.pickupSync)
+        end
+        if boombox.autoGrabGun and boombox.grabDroppedGun then
+            task.spawn(boombox.grabDroppedGun, false)
+        end
+    end,
+    grabGunNow = function()
+        if boombox.grabDroppedGun then
+            return boombox.grabDroppedGun(true)
+        end
+        return false, "Auto grab not initialized"
+    end,
+    setCoinFarm = function(on)
+        boombox.coinFarm = on == true
+        if boombox.coinFarmSync then
+            pcall(boombox.coinFarmSync)
+        end
+    end,
+    setCoinFarmMethod = function(method)
+        if method == "GLIDE" or method == "UNDER" then
+            boombox.coinFarmMethod = method
+            if boombox.coinFarmSync then
+                pcall(boombox.coinFarmSync)
+            end
+        end
+    end,
+    isUnderFarm = function()
+        return boombox.coinFarm == true and boombox.coinFarmMethod == "UNDER"
+    end,
+    setAntiAFK = function(on)
+        if boombox.setAntiAFK then
+            boombox.setAntiAFK(on == true)
+        end
+    end,
+    setAntiFling = function(on)
+        if boombox.setAntiFling then
+            boombox.setAntiFling(on == true)
+        end
+    end,
+}
+
 -- Cleanup handler for re-executions
 _G.__SprayControlCleanup = function()
+    _G.BypassHub = nil
+    pcall(boombox.desync.release)
+    if boombox.desyncGhostRelease then
+        pcall(boombox.desyncGhostRelease)
+    end
+    if boombox.coinFarmRelease then
+        pcall(boombox.coinFarmRelease)
+    end
+    if boombox.utilityRelease then
+        pcall(boombox.utilityRelease)
+    end
     isSpamming = false
     isTeleporting = false
     spamCycleToken += 1
     cooldownLoopToken += 1
     boombox.playToken += 1
-    setFreeCamActive(false)
+    if isFreeCam then
+        setFreeCamActive(false)
+    end
     setFadeGuisVisible(true)
     applyNoLagUiFreeze(false)
+    for player in pairs(playerCharConns) do
+        unwatchPlayerCharacters(player)
+    end
+    if boombox.espReleaseConns then
+        pcall(boombox.espReleaseConns)
+    end
     task.spawn(function()
         pcall(function()
             local fadeModule = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("FadeModule"))
@@ -4768,6 +8107,12 @@ _G.__SprayControlCleanup = function()
     table.clear(connections)
     if remoteReadyEvent then
         pcall(function() remoteReadyEvent:Destroy() end)
+    end
+    if boombox.espFolder and boombox.espFolder.Parent then
+        boombox.espFolder:Destroy()
+    end
+    if boombox.pickupFolder and boombox.pickupFolder.Parent then
+        boombox.pickupFolder:Destroy()
     end
     if screenGui and screenGui.Parent then
         screenGui:Destroy()
