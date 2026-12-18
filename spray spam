@@ -1,3 +1,7 @@
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
 local UserInputService = game:GetService("UserInputService")
 local ContextActionService = game:GetService("ContextActionService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -7,7 +11,121 @@ local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 
 local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    task.wait(0.05)
+    LocalPlayer = Players.LocalPlayer
+end
 local rng = Random.new()
+
+-- Auto-dismiss MM2's "Joining a friend?" screen (PlayerGui.Join.Friends.Play) and recover
+-- if MM2's Loading screen stalls on the red "2" logo after Play().
+task.spawn(function()
+    local pg = LocalPlayer:WaitForChild("PlayerGui", 15)
+    if not pg then
+        return
+    end
+    local function tryClickPlay()
+        local joinGui = pg:FindFirstChild("Join")
+        if not joinGui then
+            return false
+        end
+        if joinGui:IsA("ScreenGui") and not joinGui.Enabled then
+            return false
+        end
+        local friends = joinGui:FindFirstChild("Friends")
+        local playBtn = friends and friends:FindFirstChild("Play")
+        if not playBtn or not playBtn:IsA("GuiButton") or not playBtn.Visible or (friends:IsA("GuiObject") and not friends.Visible) then
+            return false
+        end
+        -- Prefer calling the raw Luau closure directly in task.spawn (no C-call boundary
+        -- like firesignal, so MM2's Play() can yield on task.wait(1) cleanly).
+        local fired = false
+        if typeof(getconnections) == "function" then
+            local ok, conns = pcall(getconnections, playBtn.MouseButton1Click)
+            if ok and type(conns) == "table" and #conns > 0 then
+                for _, c in ipairs(conns) do
+                    if type(c.Function) == "function" then
+                        task.spawn(c.Function)
+                        fired = true
+                    end
+                end
+            end
+        end
+        if not fired then
+            pcall(function()
+                local vim = game:GetService("VirtualInputManager")
+                local gs = game:GetService("GuiService")
+                local inset = gs:GetGuiInset()
+                local pos = playBtn.AbsolutePosition + playBtn.AbsoluteSize * 0.5 + inset
+                vim:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+                task.wait(0.05)
+                vim:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+            end)
+        end
+        return true
+    end
+
+    local function finishStalledLoading()
+        if pg:FindFirstChild("MainGUI") then
+            return true
+        end
+        local guiFolder = ReplicatedStorage:FindFirstChild("GUI")
+        local mainPc = guiFolder and guiFolder:FindFirstChild("MainPC")
+        if mainPc then
+            local clone = mainPc:Clone()
+            clone.Name = "MainGUI"
+            clone.Parent = pg
+        end
+        pcall(function()
+            game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.All, true)
+        end)
+        local loading = pg:FindFirstChild("Loading")
+        if loading then
+            loading:Destroy()
+        end
+        pcall(function()
+            local rem = ReplicatedStorage:FindFirstChild("Remotes")
+            local extras = rem and rem:FindFirstChild("Extras")
+            local loaded = extras and extras:FindFirstChild("LoadedCompletely")
+            if loaded and loaded:IsA("RemoteEvent") then
+                loaded:FireServer()
+            end
+        end)
+        return true
+    end
+
+    local clickedPlay = false
+    local coloredSince = nil
+    local deadline = os.clock() + 30
+    while os.clock() < deadline do
+        local hasMain = pg:FindFirstChild("MainGUI") ~= nil
+        local hasLoading = pg:FindFirstChild("Loading") ~= nil
+        local joinGui = pg:FindFirstChild("Join")
+        if hasMain and joinGui then
+            pcall(function() joinGui:Destroy() end)
+            joinGui = nil
+        end
+        if hasMain and not hasLoading and not joinGui then
+            break
+        end
+        if not clickedPlay and tryClickPlay() then
+            clickedPlay = true
+            task.wait(0.6)
+        else
+            local loading = pg:FindFirstChild("Loading")
+            if loading and not pg:FindFirstChild("Join") and not hasMain then
+                local colored = loading:FindFirstChild("Colored_Clean", true)
+                if colored and colored:IsA("GuiObject") and colored.Visible then
+                    coloredSince = coloredSince or os.clock()
+                    if (os.clock() - coloredSince) >= 3.0 then
+                        finishStalledLoading()
+                    end
+                end
+            end
+            task.wait(0.25)
+        end
+    end
+end)
 
 -- Prevent MCP script mapper overhead on future reconnects
 pcall(function()
@@ -126,6 +244,8 @@ local boombox = {
     coinFarmSpeed = 21,
     antiAfk = false,
     antiFling = false,
+    avoidFriends = false,
+    autoReconnect = false,
     sessionCoins = 0,
     allTimeCoins = 0,
     espFolder = nil,
@@ -445,6 +565,42 @@ if typeof(isfile) == "function" and typeof(readfile) == "function" then
                 local savedCoins = tonumber(data.allTimeCoins)
                 if savedCoins and savedCoins >= 0 then
                     boombox.allTimeCoins = math.floor(savedCoins)
+                end
+                if type(data.coinFarm) == "boolean" then boombox.coinFarm = data.coinFarm end
+                if data.coinFarmMethod == "GLIDE" or data.coinFarmMethod == "UNDER" then
+                    boombox.coinFarmMethod = data.coinFarmMethod
+                end
+                if data.coinFarmAvoidMode == "MURDERER" or data.coinFarmAvoidMode == "BOTH" or data.coinFarmAvoidMode == "OFF" then
+                    boombox.coinFarmAvoidMode = data.coinFarmAvoidMode
+                end
+                if data.coinFarmFullBag == "WAIT" or data.coinFarmFullBag == "RESET" then
+                    boombox.coinFarmFullBag = data.coinFarmFullBag
+                end
+                local savedSpeed = tonumber(data.coinFarmSpeed)
+                if savedSpeed and savedSpeed >= 10 and savedSpeed <= 60 then
+                    boombox.coinFarmSpeed = savedSpeed
+                end
+                if type(data.autoGrabGun) == "boolean" then boombox.autoGrabGun = data.autoGrabGun end
+                if type(data.espEnabled) == "boolean" then boombox.espEnabled = data.espEnabled end
+                if type(data.espLabels) == "boolean" then boombox.espLabels = data.espLabels end
+                if type(data.espDistance) == "boolean" then boombox.espDistance = data.espDistance end
+                if type(data.espFill) == "boolean" then boombox.espFill = data.espFill end
+                if type(data.espRole) == "boolean" then boombox.espRole = data.espRole end
+                local savedEspDist = tonumber(data.espMaxDistance)
+                if savedEspDist and savedEspDist >= 50 and savedEspDist <= 1000 then
+                    boombox.espMaxDistance = savedEspDist
+                end
+                if type(data.coinEsp) == "boolean" then boombox.coinEsp = data.coinEsp end
+                if type(data.gunEsp) == "boolean" then boombox.gunEsp = data.gunEsp end
+                if type(data.antiAfk) == "boolean" then boombox.antiAfk = data.antiAfk end
+                if type(data.antiFling) == "boolean" then boombox.antiFling = data.antiFling end
+                if type(data.avoidFriends) == "boolean" then boombox.avoidFriends = data.avoidFriends end
+                if type(data.autoReconnect) == "boolean" then boombox.autoReconnect = data.autoReconnect end
+                if not restoredFromSessionGui and type(data.activeTab) == "string" then
+                    local t = data.activeTab
+                    if t == "SPRAY" or t == "BOOMBOX" or t == "VISUALS" or t == "PICKUPS" or t == "DESYNC" or t == "UTILITY" then
+                        boombox.activeTab = t
+                    end
                 end
             elseif not restoredFromSessionGui then
                 initialLoadWarning = "Save file corrupted; loaded defaults"
@@ -4760,6 +4916,7 @@ local statusLabel = Instance.new("TextLabel");
             farmStateColor = Color3.fromRGB(255, 226, 130)
         end
         farmSyncUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
         if boombox.notify then
             boombox.notify(
                 if boombox.coinFarm then ("Coin Collector ON (" .. boombox.coinFarmMethod .. ")") else "Coin Collector OFF",
@@ -4774,6 +4931,7 @@ local statusLabel = Instance.new("TextLabel");
         -- character drops into the void the moment the body hold is released.
         underReleaseToSurface()
         farmSyncUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
     end))
     table.insert(connections, farmAvoidBtn.Activated:Connect(function()
         if boombox.coinFarmAvoidMode == "MURDERER" then
@@ -4785,15 +4943,18 @@ local statusLabel = Instance.new("TextLabel");
             boombox.coinFarmAvoidMode = "MURDERER"
         end
         farmSyncUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
     end))
     table.insert(connections, farmSpeedBtn.Activated:Connect(function()
         local idx = table.find(FARM_SPEEDS, boombox.coinFarmSpeed) or 2
         boombox.coinFarmSpeed = FARM_SPEEDS[(idx % #FARM_SPEEDS) + 1]
         farmSyncUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
     end))
     table.insert(connections, farmFullBagBtn.Activated:Connect(function()
         boombox.coinFarmFullBag = if boombox.coinFarmFullBag == "WAIT" then "RESET" else "WAIT"
         farmSyncUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
     end))
 
     boombox.coinFarmRelease = function()
@@ -5029,6 +5190,8 @@ local statusLabel = Instance.new("TextLabel");
         return
     end
 
+    local TeleportService = game:GetService("TeleportService")
+    local GuiService = game:GetService("GuiService")
     local VirtualUser = nil
     pcall(function()
         VirtualUser = game:GetService("VirtualUser")
@@ -5037,6 +5200,13 @@ local statusLabel = Instance.new("TextLabel");
     local utilAlive = true
     local antiAfkConn = nil
     local antiFlingConn = nil
+    local avoidFriendsConn = nil
+    local teleportFailConn = nil
+    local autoReconnectErrConn = nil
+    local autoReconnectPromptConn = nil
+    local friendHopping = false
+    local friendHopRetries = 0
+    local reconnecting = false
     local otherCollideSaved = setmetatable({}, { __mode = "k" })
 
     local function setOtherPlayersNoCollide(disable)
@@ -5118,14 +5288,244 @@ local statusLabel = Instance.new("TextLabel");
         end
     end
 
+    local function fetchPublicServers()
+        local url = string.format(
+            "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100",
+            game.PlaceId
+        )
+        local raw = nil
+        local okGet, res = pcall(function()
+            return game:HttpGet(url)
+        end)
+        if okGet and type(res) == "string" and #res > 0 then
+            raw = res
+        else
+            local reqFn = if typeof(request) == "function"
+                then request
+                elseif typeof(http_request) == "function" then http_request
+                elseif type(syn) == "table" and typeof(syn.request) == "function" then syn.request
+                else nil
+            if reqFn then
+                local okReq, resp = pcall(reqFn, { Url = url, Method = "GET" })
+                if okReq and type(resp) == "table" and type(resp.Body) == "string" then
+                    raw = resp.Body
+                end
+            end
+        end
+        if not raw then
+            return {}
+        end
+        local decOk, parsed = pcall(function()
+            return HttpService:JSONDecode(raw)
+        end)
+        if not decOk or type(parsed) ~= "table" or type(parsed.data) ~= "table" then
+            return {}
+        end
+        return parsed.data
+    end
+
+    local function queueReexecIfAvailable()
+        local qot = if typeof(queue_on_teleport) == "function"
+            then queue_on_teleport
+            elseif typeof(queueonteleport) == "function" then queueonteleport
+            elseif type(syn) == "table" and typeof(syn.queue_on_teleport) == "function" then syn.queue_on_teleport
+            else nil
+        if qot and typeof(isfile) == "function" and typeof(loadfile) == "function" then
+            local okExists, exists = pcall(isfile, "spray_paint_control.lua")
+            if okExists and exists then
+                pcall(qot, 'if not game:IsLoaded() then game.Loaded:Wait() end; task.wait(0.5); loadfile("spray_paint_control.lua")()')
+            end
+        end
+    end
+
+    local hopToDifferentServer
+    hopToDifferentServer = function(friendName)
+        if friendHopping or not utilAlive or not boombox.avoidFriends then
+            return
+        end
+        friendHopping = true
+        if boombox.saveConfig then
+            pcall(boombox.saveConfig)
+        end
+        queueReexecIfAvailable()
+        if boombox.notify then
+            boombox.notify(
+                "Friend detected (" .. tostring(friendName) .. ") - switching servers...",
+                Color3.fromRGB(255, 186, 112)
+            )
+        end
+        task.spawn(function()
+            local servers = fetchPublicServers()
+            local preferred = {}
+            local fallback = {}
+            for _, s in ipairs(servers) do
+                if type(s) == "table" and type(s.id) == "string" and s.id ~= game.JobId then
+                    local playing = tonumber(s.playing) or 0
+                    local maxP = tonumber(s.maxPlayers) or 0
+                    if maxP > 0 and playing < maxP then
+                        fallback[#fallback + 1] = s.id
+                        if playing >= 4 and playing <= maxP - 2 then
+                            preferred[#preferred + 1] = s.id
+                        end
+                    end
+                end
+            end
+            local pool = if #preferred > 0 then preferred else fallback
+            if #pool > 0 then
+                local chosen = pool[rng:NextInteger(1, #pool)]
+                local ok = pcall(function()
+                    TeleportService:TeleportToPlaceInstance(game.PlaceId, chosen, LocalPlayer, nil, { Joined = true })
+                end)
+                if not ok then
+                    friendHopping = false
+                end
+            else
+                local ok = pcall(function()
+                    TeleportService:Teleport(game.PlaceId, LocalPlayer, { Joined = true })
+                end)
+                if not ok then
+                    friendHopping = false
+                end
+            end
+        end)
+    end
+
+    local function checkPlayerIsFriend(player)
+        if not player or player == LocalPlayer or not boombox.avoidFriends or not utilAlive or friendHopping then
+            return
+        end
+        task.spawn(function()
+            local ok, isFriend = pcall(function()
+                return LocalPlayer:IsFriendsWith(player.UserId)
+            end)
+            if ok and isFriend and boombox.avoidFriends and utilAlive and not friendHopping then
+                friendHopRetries = 0
+                hopToDifferentServer(player.Name)
+            end
+        end)
+    end
+
+    local function applyAvoidFriends(on)
+        boombox.avoidFriends = on == true
+        if avoidFriendsConn and avoidFriendsConn.Connected then
+            avoidFriendsConn:Disconnect()
+            avoidFriendsConn = nil
+        end
+        if teleportFailConn and teleportFailConn.Connected then
+            teleportFailConn:Disconnect()
+            teleportFailConn = nil
+        end
+        if boombox.avoidFriends then
+            avoidFriendsConn = Players.PlayerAdded:Connect(checkPlayerIsFriend)
+            teleportFailConn = TeleportService.TeleportInitFailed:Connect(function(player)
+                if player == LocalPlayer and friendHopping and boombox.avoidFriends and utilAlive then
+                    friendHopping = false
+                    if friendHopRetries < 3 then
+                        friendHopRetries += 1
+                        task.delay(2, function()
+                            if boombox.avoidFriends and utilAlive and not friendHopping then
+                                hopToDifferentServer("retry " .. tostring(friendHopRetries))
+                            end
+                        end)
+                    end
+                end
+            end)
+            task.spawn(function()
+                for _, p in ipairs(Players:GetPlayers()) do
+                    if not boombox.avoidFriends or not utilAlive or friendHopping then
+                        break
+                    end
+                    if p ~= LocalPlayer then
+                        local ok, isFriend = pcall(function()
+                            return LocalPlayer:IsFriendsWith(p.UserId)
+                        end)
+                        if ok and isFriend and boombox.avoidFriends and utilAlive and not friendHopping then
+                            friendHopRetries = 0
+                            hopToDifferentServer(p.Name)
+                            break
+                        end
+                    end
+                end
+            end)
+        end
+    end
+
+    local function triggerReconnect()
+        if reconnecting or not boombox.autoReconnect or not utilAlive then
+            return
+        end
+        reconnecting = true
+        if boombox.saveConfig then
+            pcall(boombox.saveConfig)
+        end
+        queueReexecIfAvailable()
+        task.spawn(function()
+            for attempt = 1, 10 do
+                if not boombox.autoReconnect or not utilAlive then
+                    reconnecting = false
+                    return
+                end
+                task.wait(if attempt == 1 then 1.5 else 4.0)
+                if not boombox.autoReconnect or not utilAlive then
+                    reconnecting = false
+                    return
+                end
+                pcall(function()
+                    TeleportService:Teleport(game.PlaceId, LocalPlayer, { Joined = true })
+                end)
+            end
+            reconnecting = false
+        end)
+    end
+
+    local function applyAutoReconnect(on)
+        boombox.autoReconnect = on == true
+        if autoReconnectErrConn and autoReconnectErrConn.Connected then
+            autoReconnectErrConn:Disconnect()
+            autoReconnectErrConn = nil
+        end
+        if autoReconnectPromptConn and autoReconnectPromptConn.Connected then
+            autoReconnectPromptConn:Disconnect()
+            autoReconnectPromptConn = nil
+        end
+        if boombox.autoReconnect then
+            autoReconnectErrConn = GuiService.ErrorMessageChanged:Connect(function(msg)
+                if type(msg) == "string" and #msg > 0 then
+                    triggerReconnect()
+                end
+            end)
+            pcall(function()
+                local cg = game:GetService("CoreGui")
+                local promptGui = cg:FindFirstChild("RobloxPromptGui")
+                local overlay = promptGui and promptGui:FindFirstChild("promptOverlay")
+                if overlay then
+                    autoReconnectPromptConn = overlay.ChildAdded:Connect(function(child)
+                        if child and child.Name == "ErrorPrompt" then
+                            triggerReconnect()
+                        end
+                    end)
+                    if overlay:FindFirstChild("ErrorPrompt") then
+                        triggerReconnect()
+                    end
+                end
+            end)
+        else
+            reconnecting = false
+        end
+    end
+
     -- Left column: Protection groupbox
-    local _, protBody = createGroupbox(uLeft, "ProtectionBox", "Protection", 168, 1)
+    local _, protBody = createGroupbox(uLeft, "ProtectionBox", "Protection", 228, 1)
     local afkBtn = Instance.new("TextButton")
     local flingBtn = Instance.new("TextButton")
+    local avoidFriendsBtn = Instance.new("TextButton")
+    local reconnectBtn = Instance.new("TextButton")
     local respawnBtn = Instance.new("TextButton")
     local setAfk = mountPillToggle(afkBtn, protBody, 0, "Anti-AFK (No Idle Kick)")
     local setFling = mountPillToggle(flingBtn, protBody, 30, "Anti-Fling Defense")
-    for _, btn in ipairs({ afkBtn, flingBtn }) do
+    local setAvoidFriends = mountPillToggle(avoidFriendsBtn, protBody, 60, "Avoid Friends (Server Hop)")
+    local setReconnect = mountPillToggle(reconnectBtn, protBody, 90, "Auto-Reconnect (On Disconnect)")
+    for _, btn in ipairs({ afkBtn, flingBtn, avoidFriendsBtn, reconnectBtn }) do
         local lbl = btn:FindFirstChildOfClass("TextLabel")
         if lbl then
             lbl.TextSize = 10
@@ -5133,20 +5533,22 @@ local statusLabel = Instance.new("TextLabel");
     end
     setAfk(boombox.antiAfk)
     setFling(boombox.antiFling)
+    setAvoidFriends(boombox.avoidFriends)
+    setReconnect(boombox.autoReconnect)
 
     respawnBtn.Name = "InstantRespawnBtn"
     respawnBtn.Size = UDim2.new(1, 0, 0, 24)
-    respawnBtn.Position = UDim2.new(0, 0, 0, 62)
+    respawnBtn.Position = UDim2.new(0, 0, 0, 122)
     respawnBtn.Parent = protBody
     styleActionButton(respawnBtn, "Instant Respawn")
 
     local protStatus = Instance.new("TextLabel")
     protStatus.Name = "ProtectionStatus"
     protStatus.Size = UDim2.new(1, 0, 0, 28)
-    protStatus.Position = UDim2.new(0, 0, 0, 92)
+    protStatus.Position = UDim2.new(0, 0, 0, 152)
     protStatus.BackgroundTransparency = 1
     protStatus.Font = Enum.Font.RobotoMono
-    protStatus.Text = "Both off."
+    protStatus.Text = "All off."
     protStatus.TextColor3 = Color3.fromRGB(128, 128, 140)
     protStatus.TextSize = 10
     protStatus.TextWrapped = true
@@ -5157,11 +5559,15 @@ local statusLabel = Instance.new("TextLabel");
     local function syncProtectionUi()
         setAfk(boombox.antiAfk)
         setFling(boombox.antiFling)
+        setAvoidFriends(boombox.avoidFriends)
+        setReconnect(boombox.autoReconnect)
         local activeList = {}
         if boombox.antiAfk then table.insert(activeList, "Anti-AFK") end
         if boombox.antiFling then table.insert(activeList, "Anti-Fling") end
+        if boombox.avoidFriends then table.insert(activeList, "Avoid Friends") end
+        if boombox.autoReconnect then table.insert(activeList, "Reconnect") end
         if #activeList == 0 then
-            protStatus.Text = "Both off."
+            protStatus.Text = "All off."
             protStatus.TextColor3 = Color3.fromRGB(128, 128, 140)
         else
             protStatus.Text = "Active: " .. table.concat(activeList, " + ")
@@ -5174,15 +5580,35 @@ local statusLabel = Instance.new("TextLabel");
     boombox.setAntiAFK = function(on)
         applyAntiAfk(on)
         syncProtectionUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
     end
     boombox.setAntiFling = function(on)
         applyAntiFling(on)
         syncProtectionUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
     end
+    boombox.setAvoidFriends = function(on)
+        applyAvoidFriends(on)
+        syncProtectionUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
+    end
+    boombox.setAutoReconnect = function(on)
+        applyAutoReconnect(on)
+        syncProtectionUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
+    end
+
+    -- Activate any protection toggles restored from saved config.
+    if boombox.antiAfk then applyAntiAfk(true) end
+    if boombox.antiFling then applyAntiFling(true) end
+    if boombox.avoidFriends then applyAvoidFriends(true) end
+    if boombox.autoReconnect then applyAutoReconnect(true) end
+    syncProtectionUi()
 
     table.insert(connections, afkBtn.Activated:Connect(function()
         applyAntiAfk(not boombox.antiAfk)
         syncProtectionUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
         if boombox.notify then
             boombox.notify(
                 if boombox.antiAfk then "Anti-AFK ON" else "Anti-AFK OFF",
@@ -5193,10 +5619,33 @@ local statusLabel = Instance.new("TextLabel");
     table.insert(connections, flingBtn.Activated:Connect(function()
         applyAntiFling(not boombox.antiFling)
         syncProtectionUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
         if boombox.notify then
             boombox.notify(
                 if boombox.antiFling then "Anti-Fling ON" else "Anti-Fling OFF",
                 if boombox.antiFling then Color3.fromRGB(110, 238, 162) else Color3.fromRGB(142, 142, 156)
+            )
+        end
+    end))
+    table.insert(connections, avoidFriendsBtn.Activated:Connect(function()
+        applyAvoidFriends(not boombox.avoidFriends)
+        syncProtectionUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
+        if boombox.notify then
+            boombox.notify(
+                if boombox.avoidFriends then "Avoid Friends ON (auto server hop)" else "Avoid Friends OFF",
+                if boombox.avoidFriends then Color3.fromRGB(110, 238, 162) else Color3.fromRGB(142, 142, 156)
+            )
+        end
+    end))
+    table.insert(connections, reconnectBtn.Activated:Connect(function()
+        applyAutoReconnect(not boombox.autoReconnect)
+        syncProtectionUi()
+        if boombox.saveConfig then pcall(boombox.saveConfig) end
+        if boombox.notify then
+            boombox.notify(
+                if boombox.autoReconnect then "Auto-Reconnect ON" else "Auto-Reconnect OFF",
+                if boombox.autoReconnect then Color3.fromRGB(110, 238, 162) else Color3.fromRGB(142, 142, 156)
             )
         end
     end))
@@ -5306,6 +5755,8 @@ local statusLabel = Instance.new("TextLabel");
         utilAlive = false
         applyAntiAfk(false)
         applyAntiFling(false)
+        applyAvoidFriends(false)
+        applyAutoReconnect(false)
     end
     end)()
 
@@ -5615,6 +6066,25 @@ local function syncPoolAttribute()
                 boomboxAutoReplay = boombox.autoReplay,
                 boomboxNames = boombox.names,
                 allTimeCoins = boombox.allTimeCoins,
+                activeTab = boombox.activeTab,
+                coinFarm = boombox.coinFarm,
+                coinFarmMethod = boombox.coinFarmMethod,
+                coinFarmAvoidMode = boombox.coinFarmAvoidMode,
+                coinFarmFullBag = boombox.coinFarmFullBag,
+                coinFarmSpeed = boombox.coinFarmSpeed,
+                autoGrabGun = boombox.autoGrabGun,
+                espEnabled = boombox.espEnabled,
+                espLabels = boombox.espLabels,
+                espDistance = boombox.espDistance,
+                espFill = boombox.espFill,
+                espRole = boombox.espRole,
+                espMaxDistance = boombox.espMaxDistance,
+                coinEsp = boombox.coinEsp,
+                gunEsp = boombox.gunEsp,
+                antiAfk = boombox.antiAfk,
+                antiFling = boombox.antiFling,
+                avoidFriends = boombox.avoidFriends,
+                autoReconnect = boombox.autoReconnect,
             })
         end)
         if encOk and type(payload) == "string" then
@@ -6722,7 +7192,7 @@ function boombox.updateLayout()
         end
     end
     if boombox.utilityTabBtn and boombox.tabIcons.utility then
-        local utilOn = boombox.antiAfk or boombox.antiFling
+        local utilOn = boombox.antiAfk or boombox.antiFling or boombox.avoidFriends or boombox.autoReconnect
         boombox.utilityTabBtn.BackgroundTransparency = if isUtilityTab then 0 else 1
         boombox.tabIcons.utility.label.Text = if utilOn then "Utility [ON]" else "Utility"
         boombox.tabIcons.utility.label.TextColor3 = if isUtilityTab
@@ -8058,6 +8528,16 @@ _G.BypassHub = {
     setAntiFling = function(on)
         if boombox.setAntiFling then
             boombox.setAntiFling(on == true)
+        end
+    end,
+    setAvoidFriends = function(on)
+        if boombox.setAvoidFriends then
+            boombox.setAvoidFriends(on == true)
+        end
+    end,
+    setAutoReconnect = function(on)
+        if boombox.setAutoReconnect then
+            boombox.setAutoReconnect(on == true)
         end
     end,
 }
